@@ -10,6 +10,7 @@
 #include "settings_ini.h"
 #include "uac_clock.h"
 #include "uac_descriptors.h"
+#include "unified_hooks.h"
 #include "xtl.h"
 #include "xui.h"
 
@@ -180,6 +181,73 @@ int main(void) {
     sha256_update(&sctx, "abc", 3);
     sha256_final(&sctx, digest);
     assert(memcmp(digest, expect_abc, 32) == 0);
+  }
+
+  // 8. PowerPC UnifiedDetour relocation & scratch selection
+  {
+    HubHooksInit();
+    uint32_t fake_hook[1] = {0};
+
+    // a) mflr r12 + lwz r11, 0(r3) in saved[0..3] -> selects scratch r0 (4 words)
+    {
+      uint32_t target_a[4] = {0x7D8802A6u, 0x81630000u, 0x7C641B78u, 0x90610008u};
+      struct hub_detour d;
+      memset(&d, 0, sizeof(d));
+      assert(HubDetourInstall(&d, "scratch_r0", target_a, fake_hook) == 0);
+      assert(d.installed == 1);
+      assert(d.tramp_words == 8u);
+      // Tail jump at words 4..7 must load r0 via lis r0 (0x3C00...), ori r0 (0x6000...), mtctr r0 (0x7C0903A6), bctr (0x4E800420)
+      assert((d.trampoline[4] >> 16) == 0x3C00u);
+      assert((d.trampoline[5] >> 16) == 0x6000u);
+      assert(d.trampoline[6] == 0x7C0903A6u);
+      assert(d.trampoline[7] == 0x4E800420u);
+      HubDetourRemove(&d);
+      assert(target_a[0] == 0x7D8802A6u);
+    }
+
+    // b) All three {12, 11, 0} used -> falls back to 6-word std/ld r0, -0x30(r1)
+    {
+      uint32_t target_b[4] = {0x7D8802A6u, 0x81630000u, 0x7C0802A6u, 0x90610008u};
+      struct hub_detour d;
+      memset(&d, 0, sizeof(d));
+      assert(HubDetourInstall(&d, "preserve_r0", target_b, fake_hook) == 0);
+      assert(d.installed == 1);
+      assert(d.tramp_words == 10u);
+      assert(d.trampoline[4] == 0xF801FFD0u);
+      assert(d.trampoline[5] >> 16 == 0x3C00u);
+      assert(d.trampoline[6] >> 16 == 0x6000u);
+      assert(d.trampoline[7] == 0x7C0903A6u);
+      assert(d.trampoline[8] == 0xE801FFD0u);
+      assert(d.trampoline[9] == 0x4E800420u);
+      HubDetourRemove(&d);
+      assert(target_b[0] == 0x7D8802A6u);
+    }
+
+    // c) Far conditional branch beq +0x20 (0x41820020) relocates via bcctr 12, 2, 0
+    {
+      uint32_t target_c[4] = {0x41820020u, 0x7C641B78u, 0x90610008u, 0x9081000Cu};
+      struct hub_detour d;
+      memset(&d, 0, sizeof(d));
+      assert(HubDetourInstall(&d, "far_beq", target_c, fake_hook) == 0);
+      assert(d.installed == 1);
+      // Stack target_c is far from .bss hub_trampolines on 64-bit host, so beq expands to 4 words
+      assert(d.tramp_words == 11u);
+      assert((d.trampoline[0] >> 21) == ((0x3C00u | (12u << 5)) >> 5));
+      assert(d.trampoline[2] == (0x7C0903A6u | (12u << 21)));
+      assert(d.trampoline[3] == 0x4D820420u);  // bcctr 12, 2, 0
+      HubDetourRemove(&d);
+      assert(target_c[0] == 0x41820020u);
+    }
+
+    // d) CTR-decrementing bdnz (0x4200FFF0) is rejected with error < 0
+    {
+      uint32_t target_d[4] = {0x4200FFF0u, 0x7C641B78u, 0x90610008u, 0x9081000Cu};
+      struct hub_detour d;
+      memset(&d, 0, sizeof(d));
+      assert(HubDetourInstall(&d, "reject_bdnz", target_d, fake_hook) < 0);
+      assert(d.installed == 0);
+      assert(target_d[0] == 0x4200FFF0u);
+    }
   }
 
   printf("ALL_HOST_TESTS_PASSED\n");

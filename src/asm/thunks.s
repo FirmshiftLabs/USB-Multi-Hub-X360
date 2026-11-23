@@ -174,3 +174,9 @@ hub_fpu_shim_end:
     .globl hub_trampolines
 hub_trampolines:
     .space 32 * 32 * 4, 0
+
+    .section .ctors,"dw"
+    .balign 4
+    .globl g_hub_ctors_start
+g_hub_ctors_start:
+    .long 0

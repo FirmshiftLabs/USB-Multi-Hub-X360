@@ -32,12 +32,13 @@ def parse_pe_sections(pe_path: Path):
     if machine != 0x01F2:
         raise SystemExit(f"FAIL: unexpected PE machine 0x{machine:04X} (expected 0x01F2)")
     opt_off = coff_off + 20
+    image_base = struct.unpack_from("<I", data, opt_off + 28)[0]
     size_of_image = struct.unpack_from("<I", data, opt_off + 56)[0]
     sec_off = opt_off + opt_sz
     sections = []
     for i in range(nsec):
         off = sec_off + i * 40
-        raw_name, vsize, rva, rsz, _, _, _, _, chars = struct.unpack_from(
+        raw_name, vsize, rva, rsz, raw_ptr, _, _, _, chars = struct.unpack_from(
             "<8sIIIIIIII", data, off
         )
         name = raw_name.split(b"\x00", 1)[0].decode("ascii", "replace")
@@ -47,11 +48,21 @@ def parse_pe_sections(pe_path: Path):
                 "vsize": vsize,
                 "rva": rva,
                 "rsz": rsz,
+                "raw_ptr": raw_ptr,
                 "bss_gap": max(0, vsize - rsz),
                 "chars": chars,
             }
         )
-    return size_of_image, sections
+    return image_base, size_of_image, sections
+
+
+def read_pe_u32_be(pe_bytes: bytes, image_base: int, sections, va: int) -> int:
+    rva = va - image_base
+    for sec in sections:
+        if sec["rva"] <= rva < sec["rva"] + sec["rsz"] - 3:
+            foff = sec["raw_ptr"] + (rva - sec["rva"])
+            return struct.unpack_from(">I", pe_bytes, foff)[0]
+    raise SystemExit(f"FAIL: VA 0x{va:08X} outside mapped PE sections")
 
 
 def find_fpu_shim_bounds(objdump: str, exe_path: Path):
@@ -133,6 +144,64 @@ def check_no_newlib_hazards(map_path: Path):
         )
 
 
+def check_ctors_table(map_path: Path, exe_path: Path, image_base: int, sections):
+    syms = {}
+    global_sub_i_vas = set()
+    for line in map_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        m = re.match(r"^\s+[0-9a-fA-F]+:[0-9a-fA-F]+\s+(\S+)\s+([0-9a-fA-F]{8,16})\s+", line)
+        if not m:
+            continue
+        sym = m.group(1)
+        va = int(m.group(2), 16)
+        syms[sym] = va
+        if sym.startswith("_GLOBAL__sub_I_"):
+            global_sub_i_vas.add(va)
+
+    if "g_hub_ctors_start" not in syms or "g_hub_ctors_end" not in syms:
+        raise SystemExit("FAIL: missing g_hub_ctors_start/g_hub_ctors_end in map")
+
+    start_va = syms["g_hub_ctors_start"]
+    end_va = syms["g_hub_ctors_end"]
+    if end_va <= start_va or ((end_va - start_va) % 4) != 0:
+        raise SystemExit(
+            f"FAIL: invalid .ctors span 0x{start_va:08X}..0x{end_va:08X}"
+        )
+
+    slot_count = (end_va - start_va) // 4 - 1
+    if slot_count < 1 or slot_count != len(global_sub_i_vas):
+        raise SystemExit(
+            f"FAIL: .ctors slot count {slot_count} != _GLOBAL__sub_I_* count {len(global_sub_i_vas)}"
+        )
+
+    pe_bytes = exe_path.read_bytes()
+    if read_pe_u32_be(pe_bytes, image_base, sections, start_va) != 0:
+        raise SystemExit("FAIL: g_hub_ctors_start sentinel is non-zero")
+    if read_pe_u32_be(pe_bytes, image_base, sections, end_va) != 0:
+        raise SystemExit("FAIL: g_hub_ctors_end sentinel is non-zero")
+
+    table_vas = {
+        read_pe_u32_be(pe_bytes, image_base, sections, va)
+        for va in range(start_va + 4, end_va, 4)
+    }
+    if table_vas != global_sub_i_vas:
+        raise SystemExit(
+            f"FAIL: .ctors VAs {[hex(x) for x in sorted(table_vas)]} != "
+            f"_GLOBAL__sub_I_* {[hex(x) for x in sorted(global_sub_i_vas)]}"
+        )
+    return len(table_vas)
+
+
+def check_imports(xex_info):
+    libs = [lib["name"] for lib in xex_info.get("import_libraries", [])]
+    if libs != ["xboxkrnl.exe"]:
+        raise SystemExit(f"FAIL: unexpected XEX import libraries {libs!r} (expected ['xboxkrnl.exe'])")
+    for lib in xex_info["import_libraries"]:
+        bad = [r for r in lib["records"] if r.get("type") != 0]
+        if bad:
+            raise SystemExit(f"FAIL: non-DATA import records in {lib['name']}: {bad[:5]}")
+    return len(xex_info["import_libraries"][0]["records"])
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--objdump", default=None, help="Path to llvm-objdump")
@@ -144,13 +213,17 @@ def main():
     if args.map and args.map.exists():
         check_no_newlib_hazards(args.map)
 
-    pe_image_size, sections = parse_pe_sections(args.exe)
+    image_base, pe_image_size, sections = parse_pe_sections(args.exe)
     for sec in sections:
         if sec["bss_gap"] != 0:
             raise SystemExit(
                 f"FAIL: section {sec['name']} has non-zero BssGap=0x{sec['bss_gap']:X} "
                 f"(vsize=0x{sec['vsize']:X}, rsz=0x{sec['rsz']:X})"
             )
+
+    ctor_count = 0
+    if args.map and args.map.exists():
+        ctor_count = check_ctors_table(args.map, args.exe, image_base, sections)
 
     xex_info = inspect_xex(args.xex)
     if xex_info["magic"] != "XEX2":
@@ -172,6 +245,8 @@ def main():
             "overlaps ximecore.xex at 0x91680000"
         )
 
+    krnl_imports = check_imports(xex_info)
+
     shim_fp_count = 0
     if args.objdump:
         shim_fp_count = check_no_fp(args.objdump, args.exe)
@@ -180,6 +255,7 @@ def main():
         f"OK: {args.xex.name} | flags=0x{mod_flags:08X} "
         f"base=0x{base:08X} image=0x{xex_img_sz:X} pe=0x{pe_image_size:X} "
         f"(top=0x{base + pe_image_size:08X} <= 0x91680000) "
+        f"krnl_data_imports={krnl_imports} ctors={ctor_count} "
         f"allowlisted_ui_fp_insns={shim_fp_count}"
     )
 

@@ -751,8 +751,8 @@ def inspect_xex(path: Path) -> dict:
                 va = addrs[idx]
                 val = read_pe_dword_be(pe_bytes, va, base_addr) if pe_bytes else None
                 if val is not None:
-                    rec_lib = (val >> 24) & 0xFF
-                    rec_type = (val >> 16) & 0xFF
+                    rec_type = (val >> 24) & 0xFF
+                    rec_lib = (val >> 16) & 0xFF
                     ordinal = val & 0xFFFF
                     rec = {
                         "iat_va": f"0x{va:08X}",

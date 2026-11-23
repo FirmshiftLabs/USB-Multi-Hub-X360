@@ -5,7 +5,11 @@
 
 #include "xtl.h"
 
+#if defined(HUB_HOST_BUILD)
+uint32_t hub_trampolines[HUB_DETOUR_MAX_SLOTS * HUB_TRAMPOLINE_WORDS];
+#else
 extern uint32_t hub_trampolines[HUB_DETOUR_MAX_SLOTS * HUB_TRAMPOLINE_WORDS];
+#endif
 
 struct hub_hook_slot {
   int in_use;
@@ -28,49 +32,103 @@ void HubHooksInit(void) {
 }
 
 void HubFlushCacheRange(const void* addr, size_t len) {
-  uintptr_t start = ((uintptr_t)addr) & ~(uintptr_t)31u;
-  uintptr_t end = ((uintptr_t)addr + len + 31u) & ~(uintptr_t)31u;
+  uintptr_t start = ((uintptr_t)addr) & ~(uintptr_t)3u;
+  uintptr_t end = ((uintptr_t)addr + len + 3u) & ~(uintptr_t)3u;
   uintptr_t p;
-  for (p = start; p < end; p += 32u) {
+  for (p = start; p < end; p += 4u) {
     __dcbst((const void*)p);
   }
   __sync();
-  for (p = start; p < end; p += 32u) {
+  for (p = start; p < end; p += 4u) {
     __icbi((const void*)p);
   }
   __sync();
   __isync();
 }
 
+uint32_t HubWriteFarBranchCond(uint32_t* out, uint32_t addr, int scratch_reg,
+                               uint32_t bo, uint32_t bi, int link) {
+  uint32_t hi = (addr >> 16) & 0xFFFFu;
+  uint32_t lo = addr & 0xFFFFu;
+  uint32_t bcctr = 0x4C000420u | ((bo & 31u) << 21) | ((bi & 31u) << 16) |
+                   (link ? 1u : 0u);
+  if (!out || !addr) return 0u;
+
+  if (scratch_reg < 0) {
+    out[0] = 0xF801FFD0u;        /* std r0, -0x30(r1) */
+    out[1] = 0x3C000000u | hi;   /* lis r0, HI */
+    out[2] = 0x60000000u | lo;   /* ori r0, r0, LO */
+    out[3] = 0x7C0903A6u;        /* mtctr r0 */
+    out[4] = 0xE801FFD0u;        /* ld r0, -0x30(r1) */
+    out[5] = bcctr;
+    return 6u;
+  }
+
+  uint32_t reg = (uint32_t)(scratch_reg & 31);
+  out[0] = 0x3C000000u | (reg << 21) | hi;
+  out[1] = 0x60000000u | (reg << 21) | (reg << 16) | lo;
+  out[2] = 0x7C0903A6u | (reg << 21);
+  out[3] = bcctr;
+  return 4u;
+}
+
 size_t HubWriteFarBranch(void* destination, const void* target, int scratch_reg,
                          int link) {
-  uint32_t* out = (uint32_t*)destination;
-  uint32_t addr = (uint32_t)(uintptr_t)target;
-  uint32_t reg = (uint32_t)(scratch_reg & 31);
-  if (!out || !addr) return 0;
+  uint32_t words = HubWriteFarBranchCond(
+      (uint32_t*)destination, (uint32_t)(uintptr_t)target, scratch_reg, 20u, 0u,
+      link);
+  return (size_t)words * 4u;
+}
 
-  out[0] = 0x3C000000u | (reg << 21) | ((addr >> 16) & 0xFFFFu);  // lis reg, HI
-  out[1] = 0x60000000u | (reg << 21) | (reg << 16) | (addr & 0xFFFFu);  // ori reg, reg, LO
-  out[2] = 0x7C0903A6u | (reg << 21);  // mtctr reg
-  out[3] = link ? 0x4E800421u : 0x4E800420u;  // bctrl / bctr
-  return 16u;
+static int ppc_names_reg(uint32_t insn, int r) {
+  uint32_t op = insn >> 26;
+  uint32_t d = (insn >> 21) & 31u;
+  uint32_t a = (insn >> 16) & 31u;
+  uint32_t b = (insn >> 11) & 31u;
+  uint32_t ur = (uint32_t)r;
+
+  switch (op) {
+    case 16u:
+    case 17u:
+    case 18u:
+    case 19u: /* bc, sc, b, bclr/bcctr/CR ops: no GPRs */
+      return 0;
+    case 10u:
+    case 11u: /* cmpli, cmpi: crfD, rA, immediate */
+      return a == ur;
+    case 20u:
+    case 21u: /* rlwimi, rlwinm: rS, rA, SH immediate */
+      return d == ur || a == ur;
+    case 31u:
+      switch ((insn >> 1) & 0x3FFu) {
+        case 339u:
+        case 467u:
+        case 371u: /* mfspr, mtspr, mftb: rD/rS + SPR number */
+        case 19u:
+        case 144u:
+        case 83u:  /* mfcr, mtcrf, mfmsr */
+          return d == ur;
+      }
+      return d == ur || a == ur || b == ur;
+    case 30u:
+    case 23u: /* MD forms, rlwnm: three registers */
+      return d == ur || a == ur || b == ur;
+    default:  /* D/DS forms: rD/rS, rA, then an immediate */
+      return d == ur || a == ur;
+  }
 }
 
 static int ppc_pick_scratch_reg(const uint32_t saved[4]) {
-  int touches_r11 = 0;
-  int touches_r12 = 0;
-  for (int i = 0; i < 4; ++i) {
-    uint32_t insn = saved[i];
-    uint32_t op = insn >> 26;
-    uint32_t rd = (insn >> 21) & 31u;
-    uint32_t ra = (insn >> 16) & 31u;
-    uint32_t rb = (insn >> 11) & 31u;
-    if (rd == 11u || ra == 11u || (op == 31u && rb == 11u)) touches_r11 = 1;
-    if (rd == 12u || ra == 12u || (op == 31u && rb == 12u)) touches_r12 = 1;
+  static const int candidates[3] = {12, 11, 0};
+  for (int c = 0; c < 3; ++c) {
+    int r = candidates[c];
+    int used = 0;
+    for (int i = 0; i < 4; ++i) {
+      used |= ppc_names_reg(saved[i], r);
+    }
+    if (!used) return r;
   }
-  if (!touches_r11) return 11;
-  if (!touches_r12) return 12;
-  return 11;
+  return -1;
 }
 
 static uint32_t relocate_insn(uint32_t* dest, uint32_t* src, uint32_t* out_words,
@@ -78,51 +136,44 @@ static uint32_t relocate_insn(uint32_t* dest, uint32_t* src, uint32_t* out_words
   uint32_t insn = *src;
   uint32_t op = insn >> 26;
 
+  if ((op == 18u || op == 16u) && (insn & 2u)) {
+    /* Absolute branch ba/bla/bca/bcla does not depend on PC. */
+    out_words[0] = insn;
+    return 1u;
+  }
+
   if (op == 18u) {
-    // Unconditional branch b/bl/ba/bla
-    uint32_t aa = (insn >> 1) & 1u;
     uint32_t lk = insn & 1u;
     int32_t li = (int32_t)(insn & 0x03FFFFFCu);
     if (li & 0x02000000) li |= (int32_t)0xFC000000u;
-    uintptr_t target = aa ? (uintptr_t)(uint32_t)li
-                          : (uintptr_t)((intptr_t)(uintptr_t)src + (intptr_t)li);
-    intptr_t rel = (intptr_t)target - (intptr_t)(uintptr_t)dest;
-    if (rel >= -0x02000000 && rel <= 0x01FFFFFC) {
+    uintptr_t full_target = (uintptr_t)((intptr_t)(uintptr_t)src + (intptr_t)li);
+    int64_t rel = (int64_t)(uintptr_t)full_target - (int64_t)(uintptr_t)dest;
+    if (rel >= (int64_t)-0x02000000 && rel <= (int64_t)0x01FFFFFC) {
       out_words[0] = 0x48000000u | ((uint32_t)rel & 0x03FFFFFCu) | lk;
       return 1u;
     }
-    return (uint32_t)(HubWriteFarBranch(out_words, (const void*)target,
-                                        scratch_reg, (int)lk) / 4u);
+    return HubWriteFarBranchCond(out_words, (uint32_t)full_target, scratch_reg,
+                                 20u, 0u, (int)lk);
   }
 
   if (op == 16u) {
-    // Conditional branch bc/bcl/bca/bcla
-    uint32_t aa = (insn >> 1) & 1u;
     uint32_t lk = insn & 1u;
     uint32_t bo = (insn >> 21) & 31u;
     uint32_t bi = (insn >> 16) & 31u;
-    int32_t bd = (int32_t)(insn & 0xFFFCu);
-    if (bd & 0x8000) bd |= (int32_t)0xFFFF0000u;
-    uintptr_t target = aa ? (uintptr_t)(uint32_t)bd
-                          : (uintptr_t)((intptr_t)(uintptr_t)src + (intptr_t)bd);
-    intptr_t rel = (intptr_t)target - (intptr_t)(uintptr_t)dest;
-    if (rel >= (intptr_t)-0x8000 && rel <= (intptr_t)0x7FFCu) {
+    if (!(bo & 4u)) {
+      /* Cannot relocate CTR-decrementing branches (bdnz/bdz) via CTR. */
+      return 0u;
+    }
+    int32_t bd = (int32_t)((int16_t)(insn & 0xFFFCu));
+    uintptr_t full_target = (uintptr_t)((intptr_t)(uintptr_t)src + (intptr_t)bd);
+    int64_t rel = (int64_t)(uintptr_t)full_target - (int64_t)(uintptr_t)dest;
+    if (rel >= (int64_t)-0x8000 && rel <= (int64_t)0x7FFC) {
       out_words[0] =
           (16u << 26) | (bo << 21) | (bi << 16) | ((uint32_t)rel & 0xFFFCu) | lk;
       return 1u;
     }
-    // Invert condition around a far branch:
-    //   bc_inv +20; lis/ori/mtctr/bctr[l]
-    uint32_t inv_bo = bo ^ 0x08u;
-    if ((bo & 0x14u) == 0x14u) {
-      // Unconditional bc: emit direct far branch
-      return (uint32_t)(HubWriteFarBranch(out_words, (const void*)target,
-                                          scratch_reg, (int)lk) / 4u);
-    }
-    out_words[0] = (16u << 26) | (inv_bo << 21) | (bi << 16) | 20u;
-    uint32_t far_words = (uint32_t)(HubWriteFarBranch(
-        out_words + 1, (const void*)target, scratch_reg, (int)lk) / 4u);
-    return 1u + far_words;
+    return HubWriteFarBranchCond(out_words, (uint32_t)full_target, scratch_reg,
+                                 bo, bi, (int)lk);
   }
 
   out_words[0] = insn;
@@ -145,26 +196,29 @@ static struct hub_hook_slot* find_top_slot_for_target(uint32_t* target) {
 
 static void park_and_patch_target(uint32_t* t, const uint32_t code[4]) {
   t[0] = 0x48000000u;  // b . (park callers safely across SMP cores)
-  HubFlushCacheRange(t, 16u);
+  HubFlushCacheRange(t, 4u);
   t[1] = code[1];
   t[2] = code[2];
   t[3] = code[3];
   HubFlushCacheRange(t, 16u);
   t[0] = code[0];
-  HubFlushCacheRange(t, 16u);
+  HubFlushCacheRange(t, 4u);
 }
 
 static int build_orig_trampoline(struct hub_detour* d, const uint32_t saved[4]) {
   int scratch = ppc_pick_scratch_reg(saved);
+  uint32_t jump_words = scratch < 0 ? 6u : 4u;
   uint32_t pos = 0;
   for (int i = 0; i < 4; ++i) {
     uint32_t n = relocate_insn(d->trampoline + pos, d->target + i,
                                d->trampoline + pos, scratch);
-    if (pos + n + 4u > HUB_TRAMPOLINE_WORDS) return -4;
+    if (n == 0u) return -5;
+    if (pos + n + jump_words > HUB_TRAMPOLINE_WORDS) return -4;
     pos += n;
   }
-  pos += (uint32_t)(HubWriteFarBranch(d->trampoline + pos, d->target + 4,
-                                      scratch, 0) / 4u);
+  pos += HubWriteFarBranchCond(d->trampoline + pos,
+                               (uint32_t)(uintptr_t)(d->target + 4), scratch,
+                               20u, 0u, 0);
   d->tramp_words = pos;
   HubFlushCacheRange(d->trampoline, pos * 4u);
   return 0;
@@ -210,7 +264,7 @@ int HubDetourInstall(struct hub_detour* d, const char* name, void* target,
   for (int i = 0; i < 4; ++i) d->saved[i] = d->target[i];
   if (existing) {
     uint32_t words = (uint32_t)(HubWriteFarBranch(d->trampoline, existing->hook,
-                                                  11, 0) / 4u);
+                                                  12, 0) / 4u);
     d->tramp_words = words;
     HubFlushCacheRange(d->trampoline, words * 4u);
   } else {
@@ -222,7 +276,7 @@ int HubDetourInstall(struct hub_detour* d, const char* name, void* target,
   }
 
   uint32_t branch_code[4];
-  HubWriteFarBranch(branch_code, hook, 11, 0);
+  HubWriteFarBranch(branch_code, hook, 12, 0);
   park_and_patch_target(d->target, branch_code);
 
   g_hook_slots[slot_idx].in_use = 1;
@@ -267,7 +321,7 @@ void HubDetourRemove(struct hub_detour* d) {
         g_hook_slots[i].prev_on_target = prev;
         if (g_hook_slots[i].owner && g_hook_slots[i].owner->trampoline) {
           if (prev) {
-            HubWriteFarBranch(g_hook_slots[i].owner->trampoline, prev->hook, 11, 0);
+            HubWriteFarBranch(g_hook_slots[i].owner->trampoline, prev->hook, 12, 0);
             HubFlushCacheRange(g_hook_slots[i].owner->trampoline, 16u);
           } else {
             for (int w = 0; w < 4; ++w) g_hook_slots[i].owner->saved[w] = d->saved[w];

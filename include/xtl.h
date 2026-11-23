@@ -254,9 +254,9 @@ NTSTATUS NtSetInformationFile(HANDLE file, PIO_STATUS_BLOCK io, LPCVOID info,
 NTSTATUS NtQueryFullAttributesFile(POBJECT_ATTRIBUTES oa, PVOID info);
 void XeCryptRandom(PVOID pb, DWORD cb);
 
-DWORD XamUserGetSigninState(DWORD user_index);
+DWORD HubXamUserGetSigninState(DWORD user_index);
 #ifndef XUserGetSigninState
-#define XUserGetSigninState XamUserGetSigninState
+#define XUserGetSigninState HubXamUserGetSigninState
 #endif
 #ifndef eXUserSigninState_NotSignedIn
 #define eXUserSigninState_NotSignedIn 0u

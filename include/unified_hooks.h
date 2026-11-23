@@ -29,6 +29,12 @@ void HubHooksInit(void);
 // Flushes D-cache and invalidates I-cache across [addr, addr + len).
 void HubFlushCacheRange(const void* addr, size_t len);
 
+// Writes a (possibly conditional) PowerPC far branch to 32-bit target addr.
+// Uses 4 words via scratch_reg when >= 0, or 6 words preserving r0 when < 0.
+// Returns words written (4 or 6) or 0 if invalid.
+uint32_t HubWriteFarBranchCond(uint32_t* out, uint32_t addr, int scratch_reg,
+                               uint32_t bo, uint32_t bi, int link);
+
 // Writes an absolute far branch (lis/ori/mtctr/bctr[l]) at destination.
 // Returns bytes written (16) or 0 if invalid.
 size_t HubWriteFarBranch(void* destination, const void* target, int scratch_reg,

@@ -104,6 +104,9 @@ for src in "${CXX_SRCS[@]}"; do
   OBJS+=("$obj")
 done
 
+"$TC/bin/clang" -c src/asm/ctors_end.s -o "$BUILD_DIR/obj/ctors_end.o"
+OBJS+=("$BUILD_DIR/obj/ctors_end.o")
+
 echo "[4/4] Linking PE & synthesizing XEX2 System DLL..."
 "$TC/bin/clang++" -msoft-float -fno-exceptions -fno-rtti \
   "-Wl,/dll,/entry:DllMain,/align:0x1000,/base:$BASE_ADDR,/map:$BUILD_DIR/hub.map" \

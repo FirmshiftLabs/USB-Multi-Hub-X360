@@ -518,6 +518,36 @@ DWORD XSetThreadProcessor(HANDLE thread, DWORD hardware_thread) {
   return NT_SUCCESS(st) ? prev : (DWORD)-1;
 }
 
+typedef DWORD (*HubXamUserGetSigninStateFn)(DWORD user_index);
+
+DWORD HubXamUserGetSigninState(DWORD user_index) {
+  static HubXamUserGetSigninStateFn s_fn = NULL;
+  if (!s_fn) {
+    HANDLE xam = GetModuleHandleA("xam.xex");
+    if (xam) {
+      PVOID resolved = NULL;
+      if (NT_SUCCESS(XexGetProcedureAddress(xam, 528u, &resolved)) &&
+          resolved) {
+        s_fn = (HubXamUserGetSigninStateFn)resolved;
+      }
+    }
+  }
+  if (!s_fn) return eXUserSigninState_NotSignedIn;
+  return s_fn(user_index);
+}
+
+#else
+
+void InitializeCriticalSection(LPCRITICAL_SECTION cs) { (void)cs; }
+void DeleteCriticalSection(LPCRITICAL_SECTION cs) { (void)cs; }
+void EnterCriticalSection(LPCRITICAL_SECTION cs) { (void)cs; }
+void hub_LeaveCriticalSection(LPCRITICAL_SECTION cs) { (void)cs; }
+
+DWORD HubXamUserGetSigninState(DWORD user_index) {
+  (void)user_index;
+  return eXUserSigninState_NotSignedIn;
+}
+
 #endif  // !HUB_HOST_BUILD
 
 // ---------------------------------------------------------------------------

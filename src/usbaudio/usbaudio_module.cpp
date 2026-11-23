@@ -182,6 +182,7 @@ static DWORD g_displaced_voice_context = 0;
 static DWORD g_displaced_voice_device_id = 0;
 static DriverExtension g_extension;
 static volatile DeviceHandle* g_playback_handle = 0;
+static volatile HANDLE* g_executable_module_handle = 0;
 static usb_transport::DeviceClaimGate g_device_gate;
 static AudioHostApi g_audio_api;
 
@@ -394,18 +395,41 @@ static bool ValidateResetRoutine() {
          code[2] == 0xFBE1FFF0 && code[3] == 0x9421FFA0;
 }
 
-static bool PoolContainsOnlyTarget(BYTE* target_pool,
-                                   DeviceHandle* target) {
-  if (!target_pool || !target) return false;
-  for (DWORD controller = 0; controller < 4; ++controller) {
-    BYTE* hcd = ((BYTE**)kUsbHcdTable)[controller];
-    if (!hcd || *(BYTE**)(hcd + 0x40) != target_pool) continue;
-    DeviceHandle* root = g_get_root_hub_device_node(controller);
-    if (!root) return false;
-    for (DWORD port = 0; port < 8; ++port) {
-      DeviceHandle* device = g_get_port_device_node(root, port);
-      if (device && device != target) return false;
-    }
+static bool RootHubContainsOnlyTarget(DeviceHandle* root,
+                                      DeviceHandle* target) {
+  if (!root || !target) return false;
+  for (DWORD port = 0; port < 8; ++port) {
+    DeviceHandle* device = g_get_port_device_node(root, port);
+    if (device && device != target) return false;
+  }
+  return true;
+}
+
+static DWORD UnrecognizedPortMaskForHub(DeviceHandle* root) {
+  const DWORD kUnrecognizedTable = 0x801A7FA0;
+  const DWORD kUnrecognizedCount = 20;
+  DWORD mask = 0;
+  if (!root) return 0;
+  for (DWORD i = 0; i < kUnrecognizedCount; ++i) {
+    DeviceHandle* hub =
+        *(DeviceHandle* volatile*)(kUnrecognizedTable + i * 8);
+    DWORD bits = *(volatile DWORD*)(kUnrecognizedTable + i * 8 + 4);
+    if (hub == root) mask |= bits;
+  }
+  return mask;
+}
+
+static bool RootHubTargetIsUnambiguous(DeviceHandle* root,
+                                       DeviceHandle* target,
+                                       DWORD target_port) {
+  if (!root || !target || target_port >= 8) return false;
+  if (RootHubContainsOnlyTarget(root, target)) return true;
+  const DWORD unrec_mask = UnrecognizedPortMaskForHub(root);
+  if (!(unrec_mask & (1u << target_port))) return false;
+  for (DWORD port = 0; port < 8; ++port) {
+    if (port == target_port) continue;
+    DeviceHandle* device = g_get_port_device_node(root, port);
+    if (device && (unrec_mask & (1u << port))) return false;
   }
   return true;
 }
@@ -413,8 +437,8 @@ static bool PoolContainsOnlyTarget(BYTE* target_pool,
 // DashLaunch can load the plugin after the kernel has already rejected the
 // DAC's AudioStreaming interface. Re-enumerate exactly one verified root-port
 // device so the installed add hook gets another chance to claim it. This is
-// intentionally stricter than hotplug: ambiguous mappings or a controller
-// pool shared with any other physical device fail closed.
+// intentionally stricter than hotplug: ambiguous mappings or another device on
+// the same root hub fail closed.
 static bool ReenumerateBootDevice() {
   if (g_playback_handle || !g_device_gate.available() ||
       !ValidateResetRoutine()) {
@@ -441,6 +465,16 @@ static bool ReenumerateBootDevice() {
     }
 
     UsbDeviceDescriptor* cached = (UsbDeviceDescriptor*)(context + 0x4C);
+    const WORD cached_vid = ReadWord((const BYTE*)cached + 8);
+    const WORD cached_pid = ReadWord((const BYTE*)cached + 10);
+    if (cached_vid == 0x045Eu &&
+        (cached_pid == 0x0291u || cached_pid == 0x02A9u ||
+         cached_pid == 0x02AAu)) {
+      continue;
+    }
+    DeviceHandle* hub_device = 0;
+    DWORD hub_port = 0;
+    DWORD hub_matches = 0;
     for (DWORD port = 0; port < 8; ++port) {
       DeviceHandle* device = g_get_port_device_node(root, port);
       UsbDeviceDescriptor* descriptor = device
@@ -449,11 +483,43 @@ static bool ReenumerateBootDevice() {
           descriptor->product_id != cached->product_id) {
         continue;
       }
+      ++hub_matches;
+      hub_device = device;
+      hub_port = port;
+    }
+    if (hub_matches == 1) {
       ++matches;
-      selected = device;
+      selected = hub_device;
       selected_root = root;
       selected_hcd = hcd;
-      selected_port = port;
+      selected_port = hub_port;
+    } else if (hub_matches > 1) {
+      const DWORD unrec_mask = UnrecognizedPortMaskForHub(root);
+      DeviceHandle* unrec_device = 0;
+      DWORD unrec_port = 0;
+      DWORD unrec_matches = 0;
+      for (DWORD port = 0; port < 8; ++port) {
+        if (!(unrec_mask & (1u << port))) continue;
+        DeviceHandle* device = g_get_port_device_node(root, port);
+        UsbDeviceDescriptor* descriptor = device
+            ? g_get_device_descriptor(device) : 0;
+        if (!descriptor || descriptor->vendor_id != cached->vendor_id ||
+            descriptor->product_id != cached->product_id) {
+          continue;
+        }
+        ++unrec_matches;
+        unrec_device = device;
+        unrec_port = port;
+      }
+      if (unrec_matches == 1) {
+        ++matches;
+        selected = unrec_device;
+        selected_root = root;
+        selected_hcd = hcd;
+        selected_port = unrec_port;
+      } else {
+        matches += hub_matches;
+      }
     }
   }
 
@@ -461,7 +527,7 @@ static bool ReenumerateBootDevice() {
   if (matches != 1 || !selected || !selected_root ||
       !InNodePool(pool, selected) || !InNodePool(pool, selected_root) ||
       g_get_port_device_node(selected_root, selected_port) != selected ||
-      !PoolContainsOnlyTarget(pool, selected)) {
+      !RootHubTargetIsUnambiguous(selected_root, selected, selected_port)) {
     return false;
   }
 
@@ -631,11 +697,27 @@ static DWORD WINAPI AudioWorker(void*) {
   g_audio_api.playback_handle = (void*)g_playback_handle;
   if (!AudioInitialize(&g_audio_api)) return 0;
 
-  // Give normal enumeration time to reach the hook before recovering a DAC
-  // that the kernel rejected before DashLaunch loaded this plugin.
-  for (DWORD settle = 0; settle < 500 && !g_playback_handle && !HubIsUnloading();
-       ++settle)
-    Sleep(10);
+  // Give normal enumeration and title launch (e.g. ABadAvatar -> Aurora) time
+  // to settle before recovering a device whose USB ports were parked at boot.
+  {
+    HANDLE title =
+        g_executable_module_handle ? *g_executable_module_handle : 0;
+    DWORD stable_ms = 0;
+    for (DWORD waited_ms = 0;
+         waited_ms < 8000u && !g_playback_handle && !HubIsUnloading();
+         waited_ms += 50u) {
+      HANDLE now =
+          g_executable_module_handle ? *g_executable_module_handle : 0;
+      if (now != title) {
+        title = now;
+        stable_ms = 0;
+      } else {
+        stable_ms += 50u;
+        if (stable_ms >= 3500u) break;
+      }
+      Sleep(50);
+    }
+  }
   if (!g_playback_handle && !HubIsUnloading()) ReenumerateBootDevice();
 
   while (!HubIsUnloading()) {
@@ -733,6 +815,7 @@ int UsbAudioModuleInit(void* module) {
       !Resolve(kernel, 881, &g_get_port_device_node)) {
     return 0;
   }
+  Resolve(kernel, 403, (HANDLE**)&g_executable_module_handle);
 
   memset(&g_audio_api, 0, sizeof(g_audio_api));
   Resolve(kernel, 746, &g_audio_api.usbd_open_default_endpoint);
@@ -810,4 +893,8 @@ void UsbAudioModuleShutdown(void) {
   g_voice_present_detour.Remove();
   g_add_detour.Remove();
   g_remove_detour.Remove();
+}
+
+int UsbAudioHasActiveDevice(void) {
+  return g_playback_handle != 0 ? 1 : 0;
 }

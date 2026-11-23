@@ -10,3 +10,4 @@ __pycache__/
 Thumbs.db
 firmware/
 xone_dongle_*.bin
+*.basefile

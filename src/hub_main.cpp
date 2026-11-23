@@ -31,14 +31,15 @@ HUB_ABI_ASSERT(critical_section_size, sizeof(CRITICAL_SECTION) == 28);
 extern "C" uint32_t g_hub_data_anchor = 0x58333630u;
 
 typedef void (*crt_ctor_fn)(void);
-__attribute__((section(".CRT$XCA"), used)) crt_ctor_fn g_crt_xca_start[1] = {0};
-__attribute__((section(".CRT$XCZ"), used)) crt_ctor_fn g_crt_xcz_end[1] = {0};
+extern "C" const crt_ctor_fn g_hub_ctors_start[];
+extern "C" const crt_ctor_fn g_hub_ctors_end[];
 
 static volatile LONG g_crt_ran = 0;
 
 static void hub_run_cpp_constructors(void) {
   if (InterlockedCompareExchange(&g_crt_ran, 1, 0) != 0) return;
-  for (crt_ctor_fn* cur = g_crt_xca_start + 1; cur < g_crt_xcz_end; ++cur) {
+  for (const crt_ctor_fn* cur = g_hub_ctors_start + 1; cur < g_hub_ctors_end;
+       ++cur) {
     if (*cur) (*cur)();
   }
 }

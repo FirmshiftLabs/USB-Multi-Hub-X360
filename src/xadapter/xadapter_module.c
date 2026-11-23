@@ -21,6 +21,7 @@
 #include "hub_config.h"
 #include "hub_coordinator.h"
 #include "platform_360.h"
+#include "usbaudio_module.h"
 #include "xadapter_module.h"
 #include "xinput_360.h"
 
@@ -136,6 +137,7 @@ static HANDLE *pExecutableModule;                     /* ord 403, optional */
 static u8 g_rescan_ctx[RESCAN_CTX_SIZE] __attribute__((aligned(16)));
 static void (*pXexUnloadAndExit)(HANDLE module); /* XexUnloadImageAndExitThread, ord 418 */
 static HANDLE g_self;                            /* our own module handle */
+static volatile int g_xinput_ready;
 #define ORD_XexUnloadImageAndExitThread 418
 
 /* ---- status block, read over xbdm (magic "XA36"); initialised, so .data isn't empty ---- */
@@ -678,7 +680,10 @@ static void do_unload(void)
 	xa_usb_out_async(0);
 	g_usb.gone = 1; /* stop IN re-queue; in-flight transfers finish with done */
 	BARRIER();
-	xa_xinput_shutdown();        /* removes the kernel/XAM hooks after a quiesce */
+	if (g_xinput_ready) {
+		xa_xinput_shutdown(); /* removes the kernel/XAM hooks after a quiesce */
+		g_xinput_ready = 0;
+	}
 	xa_usbd_run(unlink_driver, NULL);
 	wait_ms(50);
 	if (g_usb.node)              /* re-enumerate the adapter so it isn't left claimed by us */
@@ -702,7 +707,10 @@ static volatile int g_release; /* cmd_release seen: the main loop hands over */
 static void do_release(void)
 {
 	xa_log("xa: releasing the adapter (node %08x) to the next build\n", (u32)g_usb.node);
-	xa_xinput_release();         /* pads unbound in XAM, then the hooks removed */
+	if (g_xinput_ready) {
+		xa_xinput_release(); /* pads unbound in XAM, then the hooks removed */
+		g_xinput_ready = 0;
+	}
 	xa_usbd_run(unlink_driver, NULL);
 	wait_ms(50);
 	g_usb.gone = 1;              /* stop IN re-queue; the next build's reset removes us */
@@ -905,10 +913,13 @@ static void rescan_on_usbd_dpc(void *context) /* xa_usbd_run: on Usbd's DPC */
  * that aren't ours stay unrecognized. */
 static void *find_unrecognized_device(void)
 {
+	if (UsbAudioHasActiveDevice())
+		return NULL;
 	for (int i = 0; i < K_UNRECOGNIZED_COUNT; i++) {
 		void *node = *(void *volatile *)(K_UNRECOGNIZED + i * 8);
+		u32 mask = *(volatile u32 *)(K_UNRECOGNIZED + i * 8 + 4);
 
-		if (node)
+		if (node && mask)
 			return node;
 	}
 	return NULL;
@@ -988,27 +999,39 @@ static void raise_priority(void)
 static volatile int g_xa_started;
 static volatile int g_driver_linked;
 
+static int ensure_xinput_ready(void)
+{
+	int err = 0;
+
+	if (g_xinput_ready)
+		return 1;
+	for (unsigned int ms = 0; !HubIsUnloading(); ms += 1000) {
+		err = xa_xinput_init();
+		if (err == 0) {
+			g_xinput_ready = 1;
+			return 1;
+		}
+		if (err != -XA_ENODEV || ms >= BOOT_RETRY_MS)
+			break;
+		wait_ms(1000);
+	}
+	return 0;
+}
+
 BODY u32 XaThreadC(void *context)
 {
+	int priority_raised = 0;
+
 	(void)context;
 	xa_log("xa: driver thread started\n");
-	raise_priority();
-	/* as a boot plugin we can be up before XAM or the drives: retry those */
-	for (unsigned int ms = 0;
-	     !HubIsUnloading() && xa_xinput_init() == -XA_ENODEV && ms < BOOT_RETRY_MS;
-	     ms += 1000)
-		wait_ms(1000);
-	/* Load firmware silently if present; never block or show missing-firmware toasts
-	 * if the user doesn't have an Xbox Wireless Adapter attached. */
-	if (!HubIsUnloading() && !load_all_firmware()) {
-		for (unsigned int ms = 0;
-		     !HubIsUnloading() && !load_all_firmware() && ms < 4000; ms += 1000)
-			wait_ms(1000);
-	}
+	/* Load firmware once at startup without blocking or retrying if no Xbox Wireless
+	 * Adapter firmware is installed; lazy reload still runs if an adapter appears. */
+	if (!HubIsUnloading())
+		load_all_firmware();
 
-	/* Coordinate boot USB port rescan under HubBootUsbLock so USB Audio and XAdapter
-	 * never mutate root-hub port reset state simultaneously. */
-	if (xa_boot_grab && !HubIsUnloading()) {
+	/* Coordinate boot USB port rescan under HubBootUsbLock only when adapter firmware
+	 * actually exists on disk, so users without a Microsoft adapter never disturb USB. */
+	if (xa_boot_grab && (g_fw[0].data != NULL || g_fw[1].data != NULL) && !HubIsUnloading()) {
 		wait_for_title_switch();
 		if (!g_usb.node && !HubIsUnloading()) {
 			HubBootUsbLock();
@@ -1032,6 +1055,11 @@ BODY u32 XaThreadC(void *context)
 		node = g_usb.node;
 		a = g_adapter;
 		xa_log("xa: adapter %08x (%04x)\n", (u32)node, adapters[a].pid);
+		if (!priority_raised) {
+			raise_priority();
+			priority_raised = 1;
+		}
+		ensure_xinput_ready();
 		if (!g_fw[a].data)
 			load_all_firmware(); /* retry lazily once adapter appears */
 		g_xa.firmware_size = g_fw[a].len;
@@ -1164,7 +1192,10 @@ void XaModuleShutdown(void)
 	xa_usb_out_async(0);
 	g_usb.gone = 1;
 	BARRIER();
-	xa_xinput_shutdown();
+	if (g_xinput_ready) {
+		xa_xinput_shutdown();
+		g_xinput_ready = 0;
+	}
 	if (g_driver_linked && g_driver.flink && g_driver.blink) {
 		xa_usbd_run(unlink_driver, NULL);
 		g_driver_linked = 0;

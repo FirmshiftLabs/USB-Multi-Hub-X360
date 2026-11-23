@@ -8,6 +8,7 @@ extern "C" {
 
 int UsbAudioModuleInit(void* module_handle);
 void UsbAudioModuleShutdown(void);
+int UsbAudioHasActiveDevice(void);
 
 #ifdef __cplusplus
 }
