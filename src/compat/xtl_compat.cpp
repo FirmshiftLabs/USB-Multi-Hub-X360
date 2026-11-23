@@ -168,7 +168,10 @@ HANDLE CreateFileA(LPCSTR filename, DWORD desired_access, DWORD share_mode,
 
   IO_STATUS_BLOCK io = {};
   HANDLE h = INVALID_HANDLE_VALUE;
-  DWORD access = desired_access | SYNCHRONIZE_ACCESS | 0x00100080u;
+  DWORD access = desired_access;
+  if (access & GENERIC_READ) access |= 0x00120089u;
+  if (access & GENERIC_WRITE) access |= 0x00120116u;
+  access = (access & ~0xC0000000u) | SYNCHRONIZE_ACCESS | 0x00000080u;
   NTSTATUS st = HubNtCreateFile(&h, access, &oa, &io, NULL,
                                 FILE_ATTRIBUTE_NORMAL, share_mode, disp,
                                 0x00000060u /* SYNCHRONOUS_IO_NONALERT | NON_DIRECTORY_FILE */);
@@ -238,6 +241,22 @@ BOOL FlushFileBuffers(HANDLE file) {
   return TRUE;
 }
 
+static NTSTATUS QueryFileEndOfFile(HANDLE file, LARGE_INTEGER* eof) {
+  IO_STATUS_BLOCK io = {};
+  BYTE net_info[56] = {};
+  NTSTATUS st = NtQueryInformationFile(file, &io, net_info, sizeof(net_info),
+                                       34u /* FileNetworkOpenInformation */);
+  if (NT_SUCCESS(st)) {
+    memcpy(eof, net_info + 40, sizeof(*eof));
+    return st;
+  }
+  BYTE std_info[24] = {};
+  st = NtQueryInformationFile(file, &io, std_info, sizeof(std_info),
+                              5u /* FileStandardInformation */);
+  if (NT_SUCCESS(st)) memcpy(eof, std_info + 8, sizeof(*eof));
+  return st;
+}
+
 DWORD SetFilePointer(HANDLE file, LONG distance, PLONG distance_high,
                      DWORD move_method) {
   if (file == INVALID_HANDLE_VALUE) {
@@ -264,15 +283,12 @@ DWORD SetFilePointer(HANDLE file, LONG distance, PLONG distance_high,
     memcpy(&cur, pos_info, sizeof(cur));
     target_pos = cur.QuadPart + offset;
   } else if (move_method == FILE_END) {
-    BYTE std_info[24] = {};
-    NTSTATUS st = NtQueryInformationFile(file, &io, std_info, sizeof(std_info),
-                                         5u /* FileStandardInformation */);
+    LARGE_INTEGER eof;
+    NTSTATUS st = QueryFileEndOfFile(file, &eof);
     if (!NT_SUCCESS(st)) {
       SetLastError(RtlNtStatusToDosError(st));
       return INVALID_SET_FILE_POINTER;
     }
-    LARGE_INTEGER eof;
-    memcpy(&eof, std_info + 8, sizeof(eof));
     target_pos = eof.QuadPart + offset;
   } else {
     SetLastError(87u);
@@ -296,16 +312,12 @@ DWORD GetFileSize(HANDLE file, LPDWORD size_high) {
     SetLastError(6u);
     return INVALID_SET_FILE_POINTER;
   }
-  BYTE std_info[24] = {};
-  IO_STATUS_BLOCK io = {};
-  NTSTATUS st = NtQueryInformationFile(file, &io, std_info, sizeof(std_info),
-                                       5u /* FileStandardInformation */);
+  LARGE_INTEGER eof;
+  NTSTATUS st = QueryFileEndOfFile(file, &eof);
   if (!NT_SUCCESS(st)) {
     SetLastError(RtlNtStatusToDosError(st));
     return INVALID_SET_FILE_POINTER;
   }
-  LARGE_INTEGER eof;
-  memcpy(&eof, std_info + 8, sizeof(eof));
   if (size_high) *size_high = (DWORD)eof.HighPart;
   SetLastError(0);
   return eof.LowPart;
@@ -442,7 +454,7 @@ void hub_LeaveCriticalSection(LPCRITICAL_SECTION cs) {
 
 void Sleep(DWORD milliseconds) {
   LONGLONG interval = -((LONGLONG)milliseconds) * 10000LL;
-  KeDelayExecutionThread(0, FALSE, &interval);
+  KeDelayExecutionThread(1u, FALSE, &interval);
 }
 
 DWORD GetTickCount(void) {

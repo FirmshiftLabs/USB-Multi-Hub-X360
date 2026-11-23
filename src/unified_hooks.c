@@ -264,7 +264,7 @@ int HubDetourInstall(struct hub_detour* d, const char* name, void* target,
   for (int i = 0; i < 4; ++i) d->saved[i] = d->target[i];
   if (existing) {
     uint32_t words = (uint32_t)(HubWriteFarBranch(d->trampoline, existing->hook,
-                                                  12, 0) / 4u);
+                                                  0, 0) / 4u);
     d->tramp_words = words;
     HubFlushCacheRange(d->trampoline, words * 4u);
   } else {
@@ -276,7 +276,7 @@ int HubDetourInstall(struct hub_detour* d, const char* name, void* target,
   }
 
   uint32_t branch_code[4];
-  HubWriteFarBranch(branch_code, hook, 12, 0);
+  HubWriteFarBranch(branch_code, hook, 0, 0);
   park_and_patch_target(d->target, branch_code);
 
   g_hook_slots[slot_idx].in_use = 1;

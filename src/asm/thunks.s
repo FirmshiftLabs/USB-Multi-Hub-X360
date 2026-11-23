@@ -6,48 +6,48 @@
     .globl \name
 \name:
     mflr    0
-    stwu    1, -208(1)
-    std     0, 192(1)
-    std     14, 48(1)
-    std     15, 56(1)
-    std     16, 64(1)
-    std     17, 72(1)
-    std     18, 80(1)
-    std     19, 88(1)
-    std     20, 96(1)
-    std     21, 104(1)
-    std     22, 112(1)
-    std     23, 120(1)
-    std     24, 128(1)
-    std     25, 136(1)
-    std     26, 144(1)
-    std     27, 152(1)
-    std     28, 160(1)
-    std     29, 168(1)
-    std     30, 176(1)
-    std     31, 184(1)
+    stwu    1, -256(1)
+    std     0, 240(1)
+    std     14, 96(1)
+    std     15, 104(1)
+    std     16, 112(1)
+    std     17, 120(1)
+    std     18, 128(1)
+    std     19, 136(1)
+    std     20, 144(1)
+    std     21, 152(1)
+    std     22, 160(1)
+    std     23, 168(1)
+    std     24, 176(1)
+    std     25, 184(1)
+    std     26, 192(1)
+    std     27, 200(1)
+    std     28, 208(1)
+    std     29, 216(1)
+    std     30, 224(1)
+    std     31, 232(1)
     bl      \target
-    ld      14, 48(1)
-    ld      15, 56(1)
-    ld      16, 64(1)
-    ld      17, 72(1)
-    ld      18, 80(1)
-    ld      19, 88(1)
-    ld      20, 96(1)
-    ld      21, 104(1)
-    ld      22, 112(1)
-    ld      23, 120(1)
-    ld      24, 128(1)
-    ld      25, 136(1)
-    ld      26, 144(1)
-    ld      27, 152(1)
-    ld      28, 160(1)
-    ld      29, 168(1)
-    ld      30, 176(1)
-    ld      31, 184(1)
-    ld      0, 192(1)
+    ld      14, 96(1)
+    ld      15, 104(1)
+    ld      16, 112(1)
+    ld      17, 120(1)
+    ld      18, 128(1)
+    ld      19, 136(1)
+    ld      20, 144(1)
+    ld      21, 152(1)
+    ld      22, 160(1)
+    ld      23, 168(1)
+    ld      24, 176(1)
+    ld      25, 184(1)
+    ld      26, 192(1)
+    ld      27, 200(1)
+    ld      28, 208(1)
+    ld      29, 216(1)
+    ld      30, 224(1)
+    ld      31, 232(1)
+    ld      0, 240(1)
     mtlr    0
-    addi    1, 1, 208
+    addi    1, 1, 256
     blr
 .endm
 
@@ -102,8 +102,8 @@ NV64_THUNK XaXamThread,      XaXamThreadC
     .globl xa_kcall9
 xa_kcall9:
     mflr    0
-    stwu    1, -128(1)
-    stw     0, 120(1)
+    stwu    1, -144(1)
+    stw     0, 136(1)
     mtctr   3
     li      11, 0
     stw     11, 0x50(1)
@@ -118,9 +118,9 @@ xa_kcall9:
     lwz     10, 28(4)
     lwz     4,  4(4)
     bctrl
-    lwz     0, 120(1)
+    lwz     0, 136(1)
     mtlr    0
-    addi    1, 1, 128
+    addi    1, 1, 144
     blr
 
 /* Allowlisted XAM UI-thread FPU ABI bridges (NEVER called from DPC/ISR). */
@@ -131,16 +131,16 @@ hub_fpu_shim_start:
     .globl xui_propval_set_float
 xui_propval_set_float:
     mflr    0
-    stwu    1, -64(1)
-    stw     0, 56(1)
-    stw     5, 48(1)
-    lfs     1, 48(1)
+    stwu    1, -128(1)
+    stw     0, 120(1)
+    stw     5, 96(1)
+    lfs     1, 96(1)
     mtctr   3
     mr      3, 4
     bctrl
-    lwz     0, 56(1)
+    lwz     0, 120(1)
     mtlr    0
-    addi    1, 1, 64
+    addi    1, 1, 128
     blr
 
 /* HRESULT xui_figure_fill_solid(const void *fn, HXUIOBJ obj, DWORD color,
@@ -148,11 +148,11 @@ xui_propval_set_float:
     .globl xui_figure_fill_solid
 xui_figure_fill_solid:
     mflr    0
-    stwu    1, -64(1)
-    stw     0, 56(1)
+    stwu    1, -128(1)
+    stw     0, 120(1)
     li      11, 0
-    stw     11, 48(1)
-    lfs     1, 48(1)
+    stw     11, 96(1)
+    lfs     1, 96(1)
     mtctr   3
     mr      3, 4
     li      4, 1
@@ -161,9 +161,9 @@ xui_figure_fill_solid:
     li      6, 0
     li      7, 0
     bctrl
-    lwz     0, 56(1)
+    lwz     0, 120(1)
     mtlr    0
-    addi    1, 1, 64
+    addi    1, 1, 128
     blr
 
     .globl hub_fpu_shim_end

@@ -53,10 +53,23 @@ struct ClockEntity {
   Byte inputs[255];
 };
 
+const unsigned kMaxPlaybackFeatureUnits = 4;
+const unsigned kMaxFeatureChannels = 3;
+
+struct PlaybackFeatureUnit {
+  Byte id;
+  Byte mute_mask;    // bit c (0..2): channel c has writable Mute (CS=0x01)
+  Byte volume_mask;  // bit c (0..2): channel c has readable+writable Volume (CS=0x02)
+};
+
 // Look up UAC2 clock entities in a specific AudioControl interface. Selectors
 // retain ALL input IDs: the active pin must be read using GET_CUR, never guessed.
 bool FindClock(const Byte* configuration, size_t available,
                Byte control_interface, Byte entity_id, ClockEntity* entity);
+unsigned FindPlaybackFeatureUnits(
+    const Byte* configuration, size_t available, Byte control_interface,
+    Byte version, Byte streaming_input_terminal,
+    PlaybackFeatureUnit* out_units, unsigned capacity);
 bool ControlReadable(Byte controls, unsigned selector);
 bool ControlWritable(Byte controls, unsigned selector);
 

@@ -8,6 +8,8 @@
 #include <stddef.h>
 #include <string.h>
 
+extern "C" volatile DWORD UsbAudioActivationDiagnostic[16];
+
 namespace {
 
 const DWORD kDiagnosticSchema = 1;
@@ -162,7 +164,8 @@ static const char* StageName(DWORD stage) {
     "read-mute", "read-volume", "verify-interface", "verify-clock",
     "verify-mute", "verify-volume", "uac1-fallback-inactive",
     "uac1-fallback-rate", "capture-active", "capture-rate",
-    "verify-capture"
+    "verify-capture", "name-language", "name-product", "name-manufacturer",
+    "hw-unmute", "hw-volume-range", "hw-volume-set"
   };
   return stage < sizeof(names) / sizeof(names[0]) ? names[stage] : "unknown";
 }
@@ -252,7 +255,9 @@ static void WriteEvent(HANDLE file, const Event& event) {
           v[8], v[9], v[10], v[11], v[12], v[13]);
       break;
     case kEventStreaming:
-      DiagPrintf(file, "tick=%lu event=streaming\n", event.tick);
+      DiagPrintf(file,
+          "tick=%lu event=streaming hw_vol_set=%lu hw_vol_max=0x%04lx hw_vol_err=0x%08lx\n",
+          event.tick, v[0], v[1], v[2]);
       break;
     case kEventDisconnected:
       DiagPrintf(file, "tick=%lu event=disconnected\n", event.tick);
@@ -387,7 +392,14 @@ void DiagnosticsFailure(DWORD error, DWORD stage, DWORD request,
   Queue(kEventFailure, values, 14, 0, 0);
 }
 
-void DiagnosticsStreaming() { Queue(kEventStreaming, 0, 0, 0, 0); }
+void DiagnosticsStreaming() {
+  DWORD values[3] = {
+    UsbAudioActivationDiagnostic[13],
+    UsbAudioActivationDiagnostic[14],
+    UsbAudioActivationDiagnostic[12],
+  };
+  Queue(kEventStreaming, values, 3, 0, 0);
+}
 void DiagnosticsDisconnected() { Queue(kEventDisconnected, 0, 0, 0, 0); }
 
 void DiagnosticsTick() {
@@ -398,12 +410,14 @@ void DiagnosticsTick() {
   if (!pending) return;
 
   RotateIfNeeded();
-  HANDLE file = CreateFileA(g_log_path, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+  HANDLE file = CreateFileA(g_log_path, GENERIC_READ | GENERIC_WRITE,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                             OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
   if (file == INVALID_HANDLE_VALUE && strcmp(g_log_path, kFallbackLogPath) != 0) {
     SetLogPath(kFallbackLogPath);
     RotateIfNeeded();
-    file = CreateFileA(g_log_path, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+    file = CreateFileA(g_log_path, GENERIC_READ | GENERIC_WRITE,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                        OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
   }
   if (file == INVALID_HANDLE_VALUE) return;

@@ -201,6 +201,11 @@ int main(void) {
       assert((d.trampoline[5] >> 16) == 0x6000u);
       assert(d.trampoline[6] == 0x7C0903A6u);
       assert(d.trampoline[7] == 0x4E800420u);
+      // Patched entry jump at target_a[0..3] also uses scratch r0 (upstream parity)
+      assert((target_a[0] >> 16) == 0x3C00u);
+      assert((target_a[1] >> 16) == 0x6000u);
+      assert(target_a[2] == 0x7C0903A6u);
+      assert(target_a[3] == 0x4E800420u);
       HubDetourRemove(&d);
       assert(target_a[0] == 0x7D8802A6u);
     }
@@ -248,6 +253,85 @@ int main(void) {
       assert(d.installed == 0);
       assert(target_d[0] == 0x4200FFF0u);
     }
+  }
+
+  // 9. UAC1/UAC2 playback Feature Unit graph discovery (G7 Pro & HyperX Cloud II)
+  {
+    // a) G7 Pro UAC1 AC topology:
+    //    Playback: IT 1 (0x0101) -> FU 9 (master mute+vol 0x03) -> OT 3 (0x0402)
+    //    Capture:  IT 2 (0x0402) -> FU 10 (0x03) -> OT 4 (0x0101)
+    const uint8_t g7_cfg[] = {
+        9, 2, 89, 0, 1, 1, 0, 0x80, 50,
+        9, 4, 2, 0, 0, 1, 1, 0, 0,
+        10, 0x24, 1, 0x00, 0x01, 45, 0, 2, 3, 4,
+        12, 0x24, 2, 1, 0x01, 0x01, 0, 2, 0x03, 0x00, 0, 0,
+        10, 0x24, 6, 9, 1, 1, 0x03, 0x00, 0x00, 0,
+        9, 0x24, 3, 3, 0x02, 0x04, 0, 9, 0,
+        12, 0x24, 2, 2, 0x02, 0x04, 0, 1, 0x00, 0x00, 0, 0,
+        9, 0x24, 6, 10, 2, 1, 0x03, 0x00, 0,
+        9, 0x24, 3, 4, 0x01, 0x01, 0, 10, 0,
+    };
+    uac::PlaybackFeatureUnit out_g7[uac::kMaxPlaybackFeatureUnits];
+    unsigned cnt_g7 = uac::FindPlaybackFeatureUnits(g7_cfg, sizeof(g7_cfg), 2, 1, 1, out_g7, 4);
+    assert(cnt_g7 == 1);
+    assert(out_g7[0].id == 9);
+    assert(out_g7[0].mute_mask == 0x01);
+    assert(out_g7[0].volume_mask == 0x01);
+
+    // b) HyperX Cloud II / C-Media sidetone mixer topology:
+    //    Playback: IT 1 (0x0101) -> Mixer 8 [1, 7] -> FU 9 (ch0=0x01, ch1=0x02, ch2=0x02) -> OT 3 (0x0302)
+    //    Sidetone: IT 2 (0x0201) -> FU 7 (0x03) -> Mixer 8 (must NOT be touched)
+    //    Capture:  IT 2 (0x0201) -> FU 10 (0x03) -> OT 4 (0x0101) (must NOT be touched)
+    const uint8_t hyperx_cfg[] = {
+        9, 2, 110, 0, 1, 1, 0, 0x80, 50,
+        9, 4, 0, 0, 0, 1, 1, 0, 0,
+        10, 0x24, 1, 0x00, 0x01, 92, 0, 2, 1, 2,
+        12, 0x24, 2, 1, 0x01, 0x01, 0, 2, 0x03, 0x00, 0, 0,
+        12, 0x24, 2, 2, 0x01, 0x02, 0, 1, 0x01, 0x00, 0, 0,
+        9, 0x24, 6, 7, 2, 1, 0x03, 0x00, 0,
+        12, 0x24, 4, 8, 2, 1, 7, 2, 0x03, 0x00, 0x00, 0,
+        10, 0x24, 6, 9, 8, 1, 0x01, 0x02, 0x02, 0,
+        9, 0x24, 3, 3, 0x02, 0x03, 0, 9, 0,
+        9, 0x24, 6, 10, 2, 1, 0x03, 0x00, 0,
+        9, 0x24, 3, 4, 0x01, 0x01, 0, 10, 0,
+    };
+    uac::PlaybackFeatureUnit out_hx[uac::kMaxPlaybackFeatureUnits];
+    unsigned cnt_hx = uac::FindPlaybackFeatureUnits(hyperx_cfg, sizeof(hyperx_cfg), 0, 1, 1, out_hx, 4);
+    assert(cnt_hx == 1);
+    assert(out_hx[0].id == 9);
+    assert(out_hx[0].mute_mask == 0x01);
+    assert(out_hx[0].volume_mask == 0x06);
+
+    // c) Chained DSP topology: IT 1 -> FU 13 (ch0 vol=0x02) -> Processing 6 -> FU 9 (0x03) -> OT 3
+    const uint8_t chain_cfg[] = {
+        9, 2, 81, 0, 1, 1, 0, 0x80, 50,
+        9, 4, 0, 0, 0, 1, 1, 0, 0,
+        9, 0x24, 1, 0x00, 0x01, 63, 0, 1, 1,
+        12, 0x24, 2, 1, 0x01, 0x01, 0, 2, 0x03, 0x00, 0, 0,
+        8, 0x24, 6, 13, 1, 1, 0x02, 0,
+        15, 0x24, 7, 6, 0x01, 0x00, 1, 13, 2, 0x03, 0x00, 0x00, 0x00, 0x00, 0,
+        10, 0x24, 6, 9, 6, 1, 0x03, 0x00, 0x00, 0,
+        9, 0x24, 3, 3, 0x02, 0x03, 0, 9, 0,
+    };
+    uac::PlaybackFeatureUnit out_ch[uac::kMaxPlaybackFeatureUnits];
+    unsigned cnt_ch = uac::FindPlaybackFeatureUnits(chain_cfg, sizeof(chain_cfg), 0, 1, 1, out_ch, 4);
+    assert(cnt_ch == 2);
+    assert(out_ch[0].id == 13 && out_ch[0].mute_mask == 0x00 && out_ch[0].volume_mask == 0x01);
+    assert(out_ch[1].id == 9 && out_ch[1].mute_mask == 0x01 && out_ch[1].volume_mask == 0x01);
+
+    // d) UAC2 Feature Unit with master Mute+Vol (0x0F) and L/R Vol (0x0C)
+    const uint8_t uac2_cfg[] = {
+        9, 2, 74, 0, 1, 1, 0, 0x80, 50,
+        9, 4, 0, 0, 0, 1, 1, 0x20, 0,
+        9, 0x24, 1, 0x00, 0x02, 0x08, 56, 0, 0,
+        17, 0x24, 2, 1, 0x01, 0x01, 0, 10, 2, 0x03, 0x00, 0x00, 0x00, 0, 0, 0, 0,
+        18, 0x24, 6, 9, 1, 0x0F, 0, 0, 0, 0x0C, 0, 0, 0, 0x0C, 0, 0, 0, 0,
+        12, 0x24, 3, 3, 0x02, 0x03, 0, 9, 10, 0, 0, 0,
+    };
+    uac::PlaybackFeatureUnit out_u2[uac::kMaxPlaybackFeatureUnits];
+    unsigned cnt_u2 = uac::FindPlaybackFeatureUnits(uac2_cfg, sizeof(uac2_cfg), 0, 2, 1, out_u2, 4);
+    assert(cnt_u2 == 1);
+    assert(out_u2[0].id == 9 && out_u2[0].mute_mask == 0x01 && out_u2[0].volume_mask == 0x07);
   }
 
   printf("ALL_HOST_TESTS_PASSED\n");

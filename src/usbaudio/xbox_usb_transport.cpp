@@ -50,8 +50,23 @@ static UsbRearmCompleteRoutine g_rearm_complete = 0;
 static DWORD g_default_endpoint = 0;
 static DWORD g_data_endpoints[3] = {0, 0, 0};
 static unsigned g_data_endpoint_count = 0;
-static CloseRequest g_close_requests[4];
+static CloseRequest* g_close_requests = 0;
 static bool g_close_default[4] = {false, false, false, false};
+
+static bool EnsureCloseRequests() {
+  if (g_close_requests) return true;
+#ifdef HUB_HOST_BUILD
+  static CloseRequest g_host_close_requests[4];
+  g_close_requests = g_host_close_requests;
+#else
+  PVOID raw = ExAllocatePool((DWORD)(sizeof(CloseRequest) * 4u + 128u));
+  if (!raw) return false;
+  uintptr_t aligned = ((uintptr_t)raw + 127u) & ~(uintptr_t)127u;
+  g_close_requests = (CloseRequest*)aligned;
+#endif
+  memset(g_close_requests, 0, sizeof(CloseRequest) * 4u);
+  return true;
+}
 
 DWORD Context() { return (GetCurrentProcessorNumber() << 16) | CurrentIrql(); }
 bool InDomain() { return Context() == ((g_processor << 16) | 2); }
@@ -134,6 +149,7 @@ extern "C" VOID ua_usb_execute(void* a, void* b, void* c, void* d) {
 BOOL UsbTransportInitialize(const AudioHostApi* api) {
   if (!api || !api->usbd_close_default_endpoint ||
       !api->usbd_close_endpoint) return FALSE;
+  if (!EnsureCloseRequests()) return FALSE;
   HANDLE kernel = GetModuleHandleA("xboxkrnl.exe");
   if (!kernel || XexGetProcedureAddress(kernel, 886, &g_dispatch) < 0 || !g_dispatch)
     return FALSE;
@@ -167,7 +183,7 @@ BOOL UsbTransportAttach(void* handle) {
 LONG __cdecl CloseComplete(DWORD request, LONG status) {
   UsbAudioCleanupDiagnostic[7] = Context();
   UsbAudioCleanupDiagnostic[6] = (DWORD)status;
-  if (!InDomain()) {
+  if (!InDomain() || !g_close_requests) {
     UsbAudioCleanupDiagnostic[15] = 0xe301;
     return 0;
   }
@@ -188,7 +204,9 @@ LONG __cdecl CloseComplete(DWORD request, LONG status) {
 BOOL UsbTransportDetach(void* handle,
                         UsbRemoveCompleteRoutine remove_complete,
                         UsbRearmCompleteRoutine rearm_complete) {
-  if (handle != g_handle || !remove_complete || !rearm_complete) return FALSE;
+  if (handle != g_handle || !remove_complete || !rearm_complete ||
+      !g_close_requests)
+    return FALSE;
   InterlockedExchange(&g_stopped, 1);
   if (!InDomain()) {
     UsbAudioCleanupDiagnostic[15] = 0xe304;

@@ -306,4 +306,135 @@ bool FindClock(const Byte* b, size_t available, Byte control, Byte id,
   *entity = result;
   return true;
 }
+
+unsigned FindPlaybackFeatureUnits(const Byte* b, size_t available,
+                                  Byte control, Byte version,
+                                  Byte streaming_input_terminal,
+                                  PlaybackFeatureUnit* out_units,
+                                  unsigned capacity) {
+  if (!out_units || !capacity || !streaming_input_terminal ||
+      (version != 1 && version != 2))
+    return 0;
+  size_t total = 0;
+  if (!Validate(b, available, &total)) return 0;
+
+  struct Edge { Byte src, dst; };
+  const unsigned kMaxEdges = 128;
+  const unsigned kMaxUnits = 32;
+  Edge edges[kMaxEdges];
+  unsigned edge_count = 0;
+  PlaybackFeatureUnit fus[kMaxUnits];
+  unsigned fu_count = 0;
+  Byte speaker_ots[kMaxUnits];
+  unsigned speaker_count = 0;
+
+  auto add_edge = [&](Byte src, Byte dst) {
+    if (!src || !dst || edge_count >= kMaxEdges) return;
+    edges[edge_count].src = src;
+    edges[edge_count].dst = dst;
+    ++edge_count;
+  };
+
+  bool in_ac = false;
+  for (size_t o = b[0]; o < total; o += b[o]) {
+    const Byte* p = b + o;
+    if (p[1] == 11) in_ac = false;
+    if (p[1] == 4)
+      in_ac = AudioInterface(p, 1, version == 2 ? 0x20 : 0) &&
+              p[2] == control && !p[3];
+    if (!in_ac || p[1] != 0x24 || p[0] < 4) continue;
+
+    const Byte subtype = p[2];
+    const Byte id = p[3];
+    if (!id) continue;
+
+    if (subtype == 0x03) {  // OUTPUT_TERMINAL
+      const unsigned min_len = version == 2 ? 12u : 9u;
+      if (p[0] >= min_len) {
+        add_edge(p[7], id);
+        if (Read16(p + 4) != 0x0101u && speaker_count < kMaxUnits)
+          speaker_ots[speaker_count++] = id;
+      }
+    } else if (subtype == 0x04 || subtype == 0x05) {  // MIXER_UNIT / SELECTOR_UNIT
+      if (p[0] >= 5) {
+        unsigned pins = p[4];
+        if (p[0] >= 5u + pins) {
+          for (unsigned k = 0; k < pins; ++k) add_edge(p[5 + k], id);
+        }
+      }
+    } else if (subtype == 0x06) {  // FEATURE_UNIT
+      if (p[0] < 5) continue;
+      add_edge(p[4], id);
+      PlaybackFeatureUnit fu = {};
+      fu.id = id;
+      if (version == 1 && p[0] >= 7) {
+        unsigned ctrl_size = p[5];
+        if (ctrl_size >= 1 && p[0] >= 6u + ctrl_size) {
+          unsigned entries = (p[0] >= 7u + ctrl_size)
+              ? ((p[0] - 7u) / ctrl_size)
+              : 1u;
+          if (entries > kMaxFeatureChannels) entries = kMaxFeatureChannels;
+          for (unsigned ch = 0; ch < entries; ++ch) {
+            Byte bits = p[6u + ch * ctrl_size];
+            if (bits & 0x01u) fu.mute_mask |= (Byte)(1u << ch);
+            if (bits & 0x02u) fu.volume_mask |= (Byte)(1u << ch);
+          }
+        }
+      } else if (version == 2 && p[0] >= 10) {
+        unsigned entries = (p[0] - 6u) / 4u;
+        if (entries > kMaxFeatureChannels) entries = kMaxFeatureChannels;
+        for (unsigned ch = 0; ch < entries; ++ch) {
+          Byte ctrl = p[5u + ch * 4u];
+          if (ControlWritable(ctrl, 1)) fu.mute_mask |= (Byte)(1u << ch);
+          if (ControlReadable(ctrl, 2) && ControlWritable(ctrl, 2))
+            fu.volume_mask |= (Byte)(1u << ch);
+        }
+      }
+      if ((fu.mute_mask || fu.volume_mask) && fu_count < kMaxUnits)
+        fus[fu_count++] = fu;
+    } else if (version == 2 && subtype == 0x07) {  // UAC2 EFFECT_UNIT
+      if (p[0] >= 7) add_edge(p[6], id);
+    } else if ((version == 1 && (subtype == 0x07 || subtype == 0x08)) ||
+               (version == 2 && (subtype == 0x08 || subtype == 0x09))) {
+      // PROCESSING_UNIT / EXTENSION_UNIT
+      if (p[0] >= 7) {
+        unsigned pins = p[6];
+        if (p[0] >= 7u + pins) {
+          for (unsigned k = 0; k < pins; ++k) add_edge(p[7 + k], id);
+        }
+      }
+    }
+  }
+
+  if (!fu_count || !speaker_count) return 0;
+
+  bool from_stream[256];
+  bool to_speaker[256];
+  memset(from_stream, 0, sizeof(from_stream));
+  memset(to_speaker, 0, sizeof(to_speaker));
+  from_stream[streaming_input_terminal] = true;
+  for (unsigned i = 0; i < speaker_count; ++i) to_speaker[speaker_ots[i]] = true;
+
+  for (unsigned step = 0; step < edge_count; ++step) {
+    bool changed = false;
+    for (unsigned e = 0; e < edge_count; ++e) {
+      if (from_stream[edges[e].src] && !from_stream[edges[e].dst]) {
+        from_stream[edges[e].dst] = true;
+        changed = true;
+      }
+      if (to_speaker[edges[e].dst] && !to_speaker[edges[e].src]) {
+        to_speaker[edges[e].src] = true;
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+
+  unsigned out_count = 0;
+  for (unsigned i = 0; i < fu_count && out_count < capacity; ++i) {
+    Byte id = fus[i].id;
+    if (from_stream[id] && to_speaker[id]) out_units[out_count++] = fus[i];
+  }
+  return out_count;
+}
 }  // namespace uac

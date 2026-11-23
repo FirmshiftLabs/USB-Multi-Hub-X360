@@ -180,7 +180,7 @@ static BYTE g_voice_binding_user = 0xFF;
 static DWORD g_voice_binding_retry_at = 0;
 static DWORD g_displaced_voice_context = 0;
 static DWORD g_displaced_voice_device_id = 0;
-static DriverExtension g_extension;
+static DriverExtension* g_extension = 0;
 static volatile DeviceHandle* g_playback_handle = 0;
 static volatile HANDLE* g_executable_module_handle = 0;
 static usb_transport::DeviceClaimGate g_device_gate;
@@ -646,13 +646,18 @@ static int AddDeviceCompleteHook(DeviceHandle* handle, int status) {
     g_device_gate.CancelActivation(handle);
     return g_add_detour.Original<AddDeviceCompleteFn>()(handle, status);
   }
+  if (!g_extension) {
+    RecordDevice(handle, status, kDeviceTransportRejected, 0);
+    g_device_gate.CancelActivation(handle);
+    return g_add_detour.Original<AddDeviceCompleteFn>()(handle, status);
+  }
   RecordDevice(handle, status, kDeviceClaimed, 0);
   UsbAudioDiagnostic[0] = profile.audio_class_version;
-  memset(&g_extension, 0, sizeof(g_extension));
-  g_extension.device_handle = handle;
-  g_extension.interface_number = profile.interface_number;
-  g_extension.interrupt_trb.flags = 1;
-  handle->driver = &g_extension;
+  memset(g_extension, 0, sizeof(*g_extension));
+  g_extension->device_handle = handle;
+  g_extension->interface_number = profile.interface_number;
+  g_extension->interrupt_trb.flags = 1;
+  handle->driver = g_extension;
   UsbDeviceDescriptor* device_descriptor = g_get_device_descriptor(handle);
   // USB descriptors are little-endian; the PPC native WORD view is swapped.
   const BYTE* device_bytes = (const BYTE*)device_descriptor;
@@ -794,6 +799,19 @@ static int g_ua_initialized = 0;
 
 int UsbAudioModuleInit(void* module) {
   if (g_ua_initialized) return 1;
+
+  if (!g_extension) {
+#ifdef HUB_HOST_BUILD
+    static DriverExtension g_host_extension;
+    g_extension = &g_host_extension;
+#else
+    PVOID raw = ExAllocatePool((DWORD)(sizeof(DriverExtension) + 128u));
+    if (!raw) return 0;
+    uintptr_t aligned = ((uintptr_t)raw + 127u) & ~(uintptr_t)127u;
+    g_extension = (DriverExtension*)aligned;
+#endif
+    memset(g_extension, 0, sizeof(*g_extension));
+  }
 
   HANDLE kernel = GetModuleHandleA("xboxkrnl.exe");
   XboxKernelVersion* version = 0;

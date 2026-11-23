@@ -88,18 +88,26 @@ def find_fpu_shim_bounds(objdump: str, exe_path: Path):
     return start_va, end_va
 
 
-def check_no_fp(objdump: str, exe_path: Path):
-    start_va, end_va = find_fpu_shim_bounds(objdump, exe_path)
-    dis = subprocess.run(
+STACK_ALLOC_RE = re.compile(
+    r"^\s*[0-9a-fA-F]+:\s+(?:[0-9a-fA-F]{2}\s+){4}\s*stwu\s+r?1\s*,\s*(-?\d+)\(r?1\)"
+)
+
+
+def disassemble_text(objdump: str, exe_path: Path) -> str:
+    return subprocess.run(
         [objdump, "-d", str(exe_path)],
         capture_output=True,
         text=True,
         check=True,
-    )
+    ).stdout
+
+
+def check_no_fp(objdump: str, exe_path: Path, dis_text: str):
+    start_va, end_va = find_fpu_shim_bounds(objdump, exe_path)
 
     offending = []
     in_symbol = ""
-    for line in dis.stdout.splitlines():
+    for line in dis_text.splitlines():
         sym_m = re.match(r"^[0-9a-fA-F]+\s+<([^>]+)>:", line)
         if sym_m:
             in_symbol = sym_m.group(1)
@@ -117,14 +125,12 @@ def check_no_fp(objdump: str, exe_path: Path):
                 offending.append(line.strip())
 
     # Secondary structural check: if two lfs f1 stubs exist without symbol table,
-    # ensure the ONLY FP instructions are those two exact UI-thread bridges
-    # (specifically: stw + lfs f1 inside <= 16 instructions of xui_* helpers).
+    # ensure the ONLY FP instructions are those two exact UI-thread bridges.
     if offending:
-        # Check if objdump omitted local symbols and only emitted our 2 `lfs 1, 48(1)` stubs
         non_shim = [
             l
             for l in offending
-            if "lfs\t1, 48(1)" not in l and "lfs 1, 48(1)" not in l
+            if "lfs\t1, 96(1)" not in l and "lfs 1, 96(1)" not in l
         ]
         if non_shim or len(offending) > 2:
             raise SystemExit(
@@ -132,6 +138,32 @@ def check_no_fp(objdump: str, exe_path: Path):
                 + "\n  ".join(offending[:20])
             )
     return len(offending)
+
+
+def check_ppc64_stack_frames(dis_text: str):
+    """Ensure every stwu r1 frame reserves >= 96 bytes (Xbox 360 ABI spill zone) and is 16-byte aligned."""
+    bad = []
+    min_frame = None
+    frame_count = 0
+    for line in dis_text.splitlines():
+        m = STACK_ALLOC_RE.match(line)
+        if not m:
+            continue
+        delta = int(m.group(1), 10)
+        if delta >= 0:
+            bad.append(line.strip())
+            continue
+        size = -delta
+        frame_count += 1
+        min_frame = size if min_frame is None else min(min_frame, size)
+        if size < 96 or (size % 16) != 0:
+            bad.append(line.strip())
+    if bad:
+        raise SystemExit(
+            "FAIL: unsafe PPC64 stack frame (< 96 bytes or non-16B aligned):\n  "
+            + "\n  ".join(bad[:20])
+        )
+    return frame_count, (min_frame or 0)
 
 
 def check_no_newlib_hazards(map_path: Path):
@@ -248,15 +280,20 @@ def main():
     krnl_imports = check_imports(xex_info)
 
     shim_fp_count = 0
+    stack_frames = 0
+    min_stack_frame = 0
     if args.objdump:
-        shim_fp_count = check_no_fp(args.objdump, args.exe)
+        dis_text = disassemble_text(args.objdump, args.exe)
+        shim_fp_count = check_no_fp(args.objdump, args.exe, dis_text)
+        stack_frames, min_stack_frame = check_ppc64_stack_frames(dis_text)
 
     print(
         f"OK: {args.xex.name} | flags=0x{mod_flags:08X} "
         f"base=0x{base:08X} image=0x{xex_img_sz:X} pe=0x{pe_image_size:X} "
         f"(top=0x{base + pe_image_size:08X} <= 0x91680000) "
         f"krnl_data_imports={krnl_imports} ctors={ctor_count} "
-        f"allowlisted_ui_fp_insns={shim_fp_count}"
+        f"allowlisted_ui_fp_insns={shim_fp_count} "
+        f"stack_frames={stack_frames}(min={min_stack_frame})"
     )
 
 
