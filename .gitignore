@@ -1,0 +1,12 @@
+build/
+build-host/
+*.o
+*.obj
+*.exe
+*.map
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+firmware/
+xone_dongle_*.bin

@@ -1,0 +1,31 @@
+{
+  "upstreams": [
+    {
+      "name": "UsbdSecPatch",
+      "repo": "InvoxiPlayGames/UsbdSecPatch",
+      "branch": "master",
+      "commit_sha": "a9c7b9b303655120c0ff970c2b727dac1abf931a",
+      "commit_date": "2026-04-01T13:46:36Z",
+      "latest_release": "1.1",
+      "local_path": "src/secpatch"
+    },
+    {
+      "name": "usb-audio-x360",
+      "repo": "TimeoutTim/usb-audio-x360",
+      "branch": "main",
+      "commit_sha": "54184309d5cc3ef3583fe3b3163e6293a25e22b6",
+      "commit_date": "2026-10-03T10:12:21Z",
+      "latest_release": "v0.1.4",
+      "local_path": "src/usbaudio"
+    },
+    {
+      "name": "Xbox360-Series-Controllers-Native",
+      "repo": "Jacckii/Xbox360-Series-Controllers-Native",
+      "branch": "main",
+      "commit_sha": "7e533d7cff16b92d5271cea645a52d5092070864",
+      "commit_date": "2026-11-01T14:25:00Z",
+      "latest_release": "v1.1.0",
+      "local_path": "src/xadapter"
+    }
+  ]
+}

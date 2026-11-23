@@ -1,0 +1,87 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Build USB Multi-Hub X360
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test-and-build-xex:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl xz-utils git gcc g++ cmake ninja-build python3 libxml2
+
+      - name: Setup OpenXeChain + patched SynthXEX
+        run: |
+          mkdir -p /opt/openxechain /tmp/synthxex-build
+          curl -fL "https://github.com/OpenXeChain/OpenXeChain/releases/download/2025-10-12-b8b8cd4/openxechain-x360-toolchain.tar.xz" -o /tmp/oxc.tar.xz
+          sudo tar -xJf /tmp/oxc.tar.xz --strip-components=1 -C /opt/openxechain
+          if [ ! -e /usr/lib/x86_64-linux-gnu/libxml2.so.2 ] && ls /usr/lib/x86_64-linux-gnu/libxml2.so.* >/dev/null 2>&1; then
+            TARGET_XML="$(ls /usr/lib/x86_64-linux-gnu/libxml2.so.* | head -n1)"
+            sudo ln -sf "$TARGET_XML" /usr/lib/x86_64-linux-gnu/libxml2.so.2
+          fi
+          git clone --depth 1 https://github.com/OpenXeChain/SynthXEX.git /tmp/synthxex-build/src
+          python3 - << 'PY'
+          from pathlib import Path
+          root = Path("/tmp/synthxex-build/src")
+          ds = root / "src/common/datastorage.h"
+          ds.write_text(ds.read_text().replace("bool nofakes;", "bool nofakes;\n\tbool isSystemDll;"))
+          oh = root / "src/setdata/optheaders.h"
+          oh.write_text(oh.read_text().replace("bool nofakes;", "bool nofakes;\nbool isSystemDll;"))
+          main_c = root / "src/main.c"
+          txt = main_c.read_text()
+          txt = txt.replace("printf(\"\\t-n", "printf(\"\\t-t [type]      title|sysdll (default title)\\n\");\n\tprintf(\"\\t-n")
+          txt = txt.replace("case 'n':", "case 't':\n\t\t\t\t\t\tif (i + 1 < argc && strcmp(argv[++i], \"sysdll\") == 0) info.isSystemDll = true;\n\t\t\t\t\t\tbreak;\n\t\t\t\t\tcase 'n':")
+          main_c.write_text(txt)
+          opt_c = root / "src/setdata/optheaders.c"
+          oc = opt_c.read_text()
+          oc = oc.replace("info->moduleFlags = 0;", "info->moduleFlags = info->isSystemDll ? 0x0000000A : 0;")
+          opt_c.write_text(oc)
+          PY
+          cmake -S /tmp/synthxex-build/src -B /tmp/synthxex-build/out -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/synthxex-build/out -j"$(nproc)"
+          sudo cp /tmp/synthxex-build/out/synthxex /opt/openxechain/bin/synthxex-patched || sudo cp /tmp/synthxex-build/out/bin/synthxex /opt/openxechain/bin/synthxex-patched
+
+      - name: Run host C++ unit tests
+        run: |
+          cmake -S . -B build-host -DBUILD_HOST_TESTS=ON
+          cmake --build build-host -j"$(nproc)"
+          ctest --test-dir build-host --output-on-failure
+
+      - name: Build USB_MULTI_HUB_X360.xex
+        run: |
+          chmod +x build.sh
+          OXC=/opt/openxechain bash build.sh
+
+      - name: Upload XEX build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: USB_MULTI_HUB_X360
+          path: |
+            dist/USB_MULTI_HUB_X360.xex
+            config/usb_multi_hub.ini
+            scripts/get-firmware.cmd
+            LICENSE
+            CREDITS.md
+
+      - name: Publish Release Asset on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-github-release@v2
+        with:
+          files: |
+            dist/USB_MULTI_HUB_X360.xex
+            config/usb_multi_hub.ini
+            scripts/get-firmware.cmd

@@ -1,0 +1,281 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "hub_config.h"
+
+#include <string.h>
+
+#include "xtl.h"
+
+static struct hub_config g_hub_config;
+
+static char ascii_tolower(char c) {
+  return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+}
+
+static int ascii_eq_nocase(const char* a, size_t alen, const char* b) {
+  size_t blen = strlen(b);
+  if (alen != blen) return 0;
+  for (size_t i = 0; i < alen; ++i) {
+    if (ascii_tolower(a[i]) != ascii_tolower(b[i])) return 0;
+  }
+  return 1;
+}
+
+static int parse_bool_val(const char* val, size_t len, int* out) {
+  if (!val || len == 0 || !out) return 0;
+  if (len == 1 && val[0] == '1') {
+    *out = 1;
+    return 1;
+  }
+  if (len == 1 && val[0] == '0') {
+    *out = 0;
+    return 1;
+  }
+  if (ascii_eq_nocase(val, len, "true") || ascii_eq_nocase(val, len, "yes") ||
+      ascii_eq_nocase(val, len, "on")) {
+    *out = 1;
+    return 1;
+  }
+  if (ascii_eq_nocase(val, len, "false") || ascii_eq_nocase(val, len, "no") ||
+      ascii_eq_nocase(val, len, "off")) {
+    *out = 0;
+    return 1;
+  }
+  return 0;
+}
+
+void HubConfigParseBuffer(const char* text, size_t length,
+                          struct hub_config* out) {
+  if (!out) return;
+  out->enable_usbd_sec_patch = 1;
+  out->enable_usb_audio = 1;
+  out->enable_xbox_wireless_adapter = 1;
+  if (!text || length == 0) return;
+
+  size_t pos = 0;
+  if (length >= 3 && (unsigned char)text[0] == 0xEF &&
+      (unsigned char)text[1] == 0xBB && (unsigned char)text[2] == 0xBF) {
+    pos = 3;
+  }
+
+  while (pos < length) {
+    size_t line_start = pos;
+    while (pos < length && text[pos] != '\n' && text[pos] != '\r') ++pos;
+    size_t line_end = pos;
+    while (pos < length && (text[pos] == '\n' || text[pos] == '\r')) ++pos;
+
+    while (line_start < line_end &&
+           (text[line_start] == ' ' || text[line_start] == '\t')) {
+      ++line_start;
+    }
+    while (line_end > line_start &&
+           (text[line_end - 1] == ' ' || text[line_end - 1] == '\t')) {
+      --line_end;
+    }
+    if (line_start == line_end) continue;
+    char first = text[line_start];
+    if (first == ';' || first == '#' || first == '[') continue;
+
+    // Strip inline comments
+    for (size_t k = line_start; k < line_end; ++k) {
+      if (text[k] == ';' || text[k] == '#') {
+        line_end = k;
+        break;
+      }
+    }
+    while (line_end > line_start &&
+           (text[line_end - 1] == ' ' || text[line_end - 1] == '\t')) {
+      --line_end;
+    }
+
+    size_t eq = line_start;
+    while (eq < line_end && text[eq] != '=') ++eq;
+    if (eq == line_end) continue;
+
+    size_t k_start = line_start;
+    size_t k_end = eq;
+    while (k_end > k_start &&
+           (text[k_end - 1] == ' ' || text[k_end - 1] == '\t')) {
+      --k_end;
+    }
+
+    size_t v_start = eq + 1;
+    size_t v_end = line_end;
+    while (v_start < v_end &&
+           (text[v_start] == ' ' || text[v_start] == '\t')) {
+      ++v_start;
+    }
+
+    const char* key = text + k_start;
+    size_t klen = k_end - k_start;
+    const char* val = text + v_start;
+    size_t vlen = v_end - v_start;
+    int flag = 0;
+
+    if (ascii_eq_nocase(key, klen, "EnableUsbdSecPatch")) {
+      if (parse_bool_val(val, vlen, &flag)) out->enable_usbd_sec_patch = flag;
+    } else if (ascii_eq_nocase(key, klen, "EnableUsbAudio")) {
+      if (parse_bool_val(val, vlen, &flag)) out->enable_usb_audio = flag;
+    } else if (ascii_eq_nocase(key, klen, "EnableXboxWirelessAdapter")) {
+      if (parse_bool_val(val, vlen, &flag)) {
+        out->enable_xbox_wireless_adapter = flag;
+      }
+    }
+  }
+}
+
+#if !defined(HUB_HOST_BUILD)
+// Resolves <plugin_dir> directly from LDR_DATA_TABLE_ENTRY->FullDllName with
+// zero disk I/O. Returns true only when it yields a valid \Device\... path.
+static bool extract_plugin_dir_from_ldr(void* module_handle, char* out,
+                                        size_t cap) {
+  if (!out || cap == 0) return false;
+  out[0] = '\0';
+  if (!module_handle) return false;
+
+  LDR_DATA_TABLE_ENTRY_MIN* ldr = (LDR_DATA_TABLE_ENTRY_MIN*)module_handle;
+  if (!ldr->FullDllName.Buffer || ldr->FullDllName.Length == 0 ||
+      ldr->FullDllName.Length >= 512) {
+    return false;
+  }
+
+  ANSI_STRING ansi = {0, 0, NULL};
+  if (!NT_SUCCESS(RtlUnicodeStringToAnsiString(&ansi, &ldr->FullDllName,
+                                              TRUE)) ||
+      !ansi.Buffer) {
+    return false;
+  }
+
+  size_t len = ansi.Length;
+  if (len >= cap) len = cap - 1;
+  memcpy(out, ansi.Buffer, len);
+  out[len] = '\0';
+  RtlFreeAnsiString(&ansi);
+
+  // Trim filename down to directory (without trailing backslash).
+  char* slash = strrchr(out, '\\');
+  if (slash && slash > out) {
+    *slash = '\0';
+    if (strlen(out) > 8u && memcmp(out, "\\Device\\", 8u) == 0) {
+      return true;
+    }
+  }
+  out[0] = '\0';
+  return false;
+}
+
+static void extract_plugin_dir_nt(void* module_handle, char* out, size_t cap,
+                                  bool* have_exact_plugin_dir) {
+  if (!out || cap == 0) return;
+  out[0] = '\0';
+  if (have_exact_plugin_dir) *have_exact_plugin_dir = false;
+
+  if (extract_plugin_dir_from_ldr(module_handle, out, cap)) {
+    if (have_exact_plugin_dir) *have_exact_plugin_dir = true;
+    return;
+  }
+
+  // Fallback probe locations only when FullDllName wasn't populated
+  static const char* const kFallbackDirs[] = {
+      "\\Device\\Mass0",
+      "\\Device\\Mass1",
+      "\\Device\\Mass2",
+      "\\Device\\Harddisk0\\Partition1",
+      "\\Device\\Harddisk0\\Partition1\\Plugins",
+  };
+  for (size_t i = 0; i < sizeof(kFallbackDirs) / sizeof(kFallbackDirs[0]); ++i) {
+    char probe[260];
+    hub_snprintf(probe, sizeof(probe), "%s\\usb_multi_hub.ini", kFallbackDirs[i]);
+    if (GetFileAttributesA(probe) != INVALID_FILE_ATTRIBUTES) {
+      size_t n = strlen(kFallbackDirs[i]);
+      if (n >= cap) n = cap - 1;
+      memcpy(out, kFallbackDirs[i], n);
+      out[n] = '\0';
+      return;
+    }
+  }
+  const char* def = "\\Device\\Harddisk0\\Partition1";
+  size_t n = strlen(def);
+  if (n >= cap) n = cap - 1;
+  memcpy(out, def, n);
+  out[n] = '\0';
+}
+
+static bool try_load_ini_file(const char* path, struct hub_config* cfg) {
+  if (!path || !path[0]) return false;
+  if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) return false;
+
+  HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                         NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (f == INVALID_HANDLE_VALUE) return false;
+
+  bool loaded = false;
+  char buf[2048];
+  DWORD read_bytes = 0;
+  if (ReadFile(f, buf, sizeof(buf) - 1, &read_bytes, NULL) && read_bytes > 0) {
+    buf[read_bytes] = '\0';
+    HubConfigParseBuffer(buf, read_bytes, cfg);
+    cfg->ini_found = 1;
+    size_t plen = strlen(path);
+    if (plen >= sizeof(cfg->ini_path_nt)) plen = sizeof(cfg->ini_path_nt) - 1;
+    memcpy(cfg->ini_path_nt, path, plen);
+    cfg->ini_path_nt[plen] = '\0';
+    loaded = true;
+  }
+  CloseHandle(f);
+  return loaded;
+}
+#endif
+
+void HubConfigInit(void* module_handle, struct hub_config* out) {
+  struct hub_config* cfg = out ? out : &g_hub_config;
+  memset(cfg, 0, sizeof(*cfg));
+  HubConfigParseBuffer(NULL, 0, cfg);
+
+#if !defined(HUB_HOST_BUILD)
+  bool have_exact_plugin_dir = false;
+  extract_plugin_dir_nt(module_handle, cfg->plugin_dir_nt,
+                        sizeof(cfg->plugin_dir_nt), &have_exact_plugin_dir);
+
+  if (have_exact_plugin_dir) {
+    // Loaded from a known \Device\... directory: only probe next to the plugin
+    // so DllMain never stalls on unmounted USB/HDD partitions at boot.
+    char path[260];
+    hub_snprintf(path, sizeof(path), "%s\\usb_multi_hub.ini",
+                 cfg->plugin_dir_nt);
+    try_load_ini_file(path, cfg);
+  } else {
+    static const char* const kIniCandidates[] = {
+        "%s\\usb_multi_hub.ini",
+        "\\Device\\Mass0\\usb_multi_hub.ini",
+        "\\Device\\Mass1\\usb_multi_hub.ini",
+        "\\Device\\Mass2\\usb_multi_hub.ini",
+        "\\Device\\Harddisk0\\Partition1\\usb_multi_hub.ini",
+    };
+
+    for (size_t i = 0; i < sizeof(kIniCandidates) / sizeof(kIniCandidates[0]);
+         ++i) {
+      char path[260];
+      if (i == 0) {
+        if (!cfg->plugin_dir_nt[0]) continue;
+        hub_snprintf(path, sizeof(path), kIniCandidates[0], cfg->plugin_dir_nt);
+      } else {
+        size_t n = strlen(kIniCandidates[i]);
+        if (n >= sizeof(path)) n = sizeof(path) - 1;
+        memcpy(path, kIniCandidates[i], n);
+        path[n] = '\0';
+      }
+      if (try_load_ini_file(path, cfg)) break;
+    }
+  }
+#else
+  (void)module_handle;
+#endif
+
+  if (out && out != &g_hub_config) {
+    g_hub_config = *out;
+  }
+}
+
+const struct hub_config* HubConfigGet(void) { return &g_hub_config; }
+
+const char* HubGetPluginDirNt(void) { return g_hub_config.plugin_dir_nt; }

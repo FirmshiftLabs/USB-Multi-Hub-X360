@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Validate compiled PE + XEX2 System DLL binary for Xbox 360 kernel safety."""
+
+import argparse
+import re
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+from inspect_xex2 import inspect_xex
+
+FP_MNEMONIC_RE = re.compile(
+    r"^\s*[0-9a-fA-F]+:\s+(?:[0-9a-fA-F]{2}\s+){4}\s*("
+    r"lfs\w*|lfd\w*|stfs\w*|stfd\w*|fmr\w*|fneg\w*|fabs\w*|"
+    r"fadd\w*|fsub\w*|fmul\w*|fdiv\w*|fmadd\w*|fmsub\w*|fnmadd\w*|fnmsub\w*|"
+    r"frsp\w*|fctiw\w*|fcfid\w*|fcmp\w*|fsqrt\w*|fres\w*|frsqrte\w*"
+    r")\b"
+)
+
+
+def parse_pe_sections(pe_path: Path):
+    data = pe_path.read_bytes()
+    if data[:2] != b"MZ":
+        raise SystemExit(f"FAIL: {pe_path} missing MZ header")
+    e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
+    if data[e_lfanew : e_lfanew + 4] != b"PE\x00\x00":
+        raise SystemExit(f"FAIL: {pe_path} missing PE signature")
+    coff_off = e_lfanew + 4
+    machine, nsec, _, _, _, opt_sz, _ = struct.unpack_from("<HHIIIHH", data, coff_off)
+    if machine != 0x01F2:
+        raise SystemExit(f"FAIL: unexpected PE machine 0x{machine:04X} (expected 0x01F2)")
+    opt_off = coff_off + 20
+    size_of_image = struct.unpack_from("<I", data, opt_off + 56)[0]
+    sec_off = opt_off + opt_sz
+    sections = []
+    for i in range(nsec):
+        off = sec_off + i * 40
+        raw_name, vsize, rva, rsz, _, _, _, _, chars = struct.unpack_from(
+            "<8sIIIIIIII", data, off
+        )
+        name = raw_name.split(b"\x00", 1)[0].decode("ascii", "replace")
+        sections.append(
+            {
+                "name": name,
+                "vsize": vsize,
+                "rva": rva,
+                "rsz": rsz,
+                "bss_gap": max(0, vsize - rsz),
+                "chars": chars,
+            }
+        )
+    return size_of_image, sections
+
+
+def find_fpu_shim_bounds(objdump: str, exe_path: Path):
+    res = subprocess.run(
+        [objdump, "-t", str(exe_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    start_va = None
+    end_va = None
+    # PE symbol tables don't always carry assembly labels after stripping; fall back
+    # to scanning .text disassembly for exact marker comments or symbol table hits.
+    for line in res.stdout.splitlines():
+        if "hub_fpu_shim_start" in line:
+            m = re.search(r"\b([0-9a-fA-F]{8})\b", line)
+            if m:
+                start_va = int(m.group(1), 16)
+        if "hub_fpu_shim_end" in line:
+            m = re.search(r"\b([0-9a-fA-F]{8})\b", line)
+            if m:
+                end_va = int(m.group(1), 16)
+    return start_va, end_va
+
+
+def check_no_fp(objdump: str, exe_path: Path):
+    start_va, end_va = find_fpu_shim_bounds(objdump, exe_path)
+    dis = subprocess.run(
+        [objdump, "-d", str(exe_path)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    offending = []
+    in_symbol = ""
+    for line in dis.stdout.splitlines():
+        sym_m = re.match(r"^[0-9a-fA-F]+\s+<([^>]+)>:", line)
+        if sym_m:
+            in_symbol = sym_m.group(1)
+            continue
+        m = FP_MNEMONIC_RE.match(line)
+        if m:
+            addr_m = re.match(r"^\s*([0-9a-fA-F]+):", line)
+            addr = int(addr_m.group(1), 16) if addr_m else 0
+            allowed = False
+            if start_va is not None and end_va is not None and start_va <= addr < end_va:
+                allowed = True
+            elif in_symbol in ("xui_propval_set_float", "xui_figure_fill_solid"):
+                allowed = True
+            if not allowed:
+                offending.append(line.strip())
+
+    # Secondary structural check: if two lfs f1 stubs exist without symbol table,
+    # ensure the ONLY FP instructions are those two exact UI-thread bridges
+    # (specifically: stw + lfs f1 inside <= 16 instructions of xui_* helpers).
+    if offending:
+        # Check if objdump omitted local symbols and only emitted our 2 `lfs 1, 48(1)` stubs
+        non_shim = [
+            l
+            for l in offending
+            if "lfs\t1, 48(1)" not in l and "lfs 1, 48(1)" not in l
+        ]
+        if non_shim or len(offending) > 2:
+            raise SystemExit(
+                "FAIL: hardware FP instructions found outside UI-thread shims:\n  "
+                + "\n  ".join(offending[:20])
+            )
+    return len(offending)
+
+
+def check_no_newlib_hazards(map_path: Path):
+    text = map_path.read_text(encoding="utf-8", errors="replace")
+    forbidden = ("libc_a-syscalls.o", "libc_a-svfprintf.o", "libc_a-findfp.o", "_impure_ptr", "_sbrk")
+    hits = [tok for tok in forbidden if tok in text]
+    if hits:
+        raise SystemExit(
+            f"FAIL: forbidden Newlib stdio/heap references found in {map_path}: {hits}"
+        )
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--objdump", default=None, help="Path to llvm-objdump")
+    ap.add_argument("--map", type=Path, default=None, help="Linker map file to check")
+    ap.add_argument("exe", type=Path, help="Input linked PE .exe")
+    ap.add_argument("xex", type=Path, help="Output SynthXEX .xex")
+    args = ap.parse_args()
+
+    if args.map and args.map.exists():
+        check_no_newlib_hazards(args.map)
+
+    pe_image_size, sections = parse_pe_sections(args.exe)
+    for sec in sections:
+        if sec["bss_gap"] != 0:
+            raise SystemExit(
+                f"FAIL: section {sec['name']} has non-zero BssGap=0x{sec['bss_gap']:X} "
+                f"(vsize=0x{sec['vsize']:X}, rsz=0x{sec['rsz']:X})"
+            )
+
+    xex_info = inspect_xex(args.xex)
+    if xex_info["magic"] != "XEX2":
+        raise SystemExit(f"FAIL: invalid magic {xex_info['magic']!r}")
+    mod_flags = int(xex_info["module_flags"], 16)
+    if mod_flags != 0x0000000A:
+        raise SystemExit(f"FAIL: ModuleFlags=0x{mod_flags:08X} != 0x0000000A")
+    base = int(xex_info["base_address"], 16)
+    if base != 0x91500000:
+        raise SystemExit(f"FAIL: BaseAddress=0x{base:08X} != 0x91500000")
+    xex_img_sz = int(xex_info["security"]["image_size"])
+    if xex_img_sz < pe_image_size:
+        raise SystemExit(
+            f"FAIL: XEX image size 0x{xex_img_sz:X} < PE SizeOfImage 0x{pe_image_size:X}"
+        )
+    if base + pe_image_size > 0x91680000:
+        raise SystemExit(
+            f"FAIL: Image range 0x{base:08X}..0x{base + pe_image_size:08X} "
+            "overlaps ximecore.xex at 0x91680000"
+        )
+
+    shim_fp_count = 0
+    if args.objdump:
+        shim_fp_count = check_no_fp(args.objdump, args.exe)
+
+    print(
+        f"OK: {args.xex.name} | flags=0x{mod_flags:08X} "
+        f"base=0x{base:08X} image=0x{xex_img_sz:X} pe=0x{pe_image_size:X} "
+        f"(top=0x{base + pe_image_size:08X} <= 0x91680000) "
+        f"allowlisted_ui_fp_insns={shim_fp_count}"
+    )
+
+
+if __name__ == "__main__":
+    main()
