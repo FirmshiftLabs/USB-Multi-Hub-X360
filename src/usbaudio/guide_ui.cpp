@@ -4,6 +4,7 @@
 #include <string.h>
 #include "audio.h"
 #include "detour.h"
+#include "diagnostics.h"
 #include "guide_icons.h"
 #include "guide_layout.h"
 
@@ -20,6 +21,19 @@ typedef DWORD (NTAPI* BuildResourceLocatorFn)(HANDLE, LPCWSTR, LPCWSTR,
                                                LPWSTR, DWORD);
 static PowerPcDetour g_create_detour;
 static volatile LONG g_install_state = 0;
+static volatile LONG g_guide_diag_mask = 0;
+
+static void EmitGuideDiagOnce(DWORD stage, DWORD status) {
+  const LONG bit = 1L << stage;
+  for (;;) {
+    LONG cur = g_guide_diag_mask;
+    if (cur & bit) return;
+    if (InterlockedCompareExchange(&g_guide_diag_mask, cur | bit, cur) == cur) {
+      DiagnosticsGuideUi(stage, status);
+      return;
+    }
+  }
+}
 static XUIClass g_volume_class;
 static HXUICLASS g_volume_class_handle = 0;
 static XUIClass g_settings_class;
@@ -1096,7 +1110,13 @@ HRESULT SceneCreateImpl(LPCWSTR base, LPCWSTR path, void* data, HXUIOBJ* scene) 
       g_guide_main_scene = *scene;
       // All object work is on the Guide thread; the audio worker never touches XUI.
       HXUIOBJ media = Find(*scene, L"Tab3");
-      if (media) InjectMedia(media);
+      if (!media) {
+        EmitGuideDiagOnce(3, 0xE001u);
+      } else if (InjectMedia(media)) {
+        EmitGuideDiagOnce(2, 1u);
+      } else {
+        EmitGuideDiagOnce(3, 0xE002u);
+      }
     }
   }
   return result;
@@ -1199,6 +1219,7 @@ VOID GuideUiTick() {
   if (!nova && ticks < 600) return;
   LONG state = Install() ? 1 : -1;
   InterlockedExchange(&g_install_state, state);
+  EmitGuideDiagOnce(1, (DWORD)state);
 }
 
 VOID GuideUiShutdown() {

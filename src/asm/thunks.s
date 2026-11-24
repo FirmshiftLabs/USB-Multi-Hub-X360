@@ -8,6 +8,8 @@
     mflr    0
     stwu    1, -256(1)
     std     0, 240(1)
+    mfcr    0
+    stw     0, 248(1)
     std     14, 96(1)
     std     15, 104(1)
     std     16, 112(1)
@@ -45,6 +47,8 @@
     ld      29, 216(1)
     ld      30, 224(1)
     ld      31, 232(1)
+    lwz     0, 248(1)
+    mtcr    0
     ld      0, 240(1)
     mtlr    0
     addi    1, 1, 256
@@ -71,6 +75,7 @@ NV64_THUNK ua_thunk_feedback_urb_complete,  ua_feedback_urb_complete
 NV64_THUNK ua_thunk_mic_urb_complete,       ua_mic_urb_complete
 NV64_THUNK ua_thunk_usb_execute,            ua_usb_execute
 NV64_THUNK ua_thunk_usb_run_domain,         ua_usb_run_domain
+NV64_THUNK ua_thunk_usb_run_unattached,     ua_usb_run_unattached
 NV64_THUNK ua_thunk_usb_rearm_domain,       ua_usb_rearm_domain
 NV64_THUNK ua_thunk_usb_close_complete,     ua_usb_close_complete
 NV64_THUNK ua_thunk_mec_render_capture,     ua_mec_render_capture_callback

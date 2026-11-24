@@ -47,5 +47,8 @@ void DiagnosticsFailure(DWORD error, DWORD stage, DWORD request,
                         const uac::Format& format);
 void DiagnosticsStreaming();
 void DiagnosticsDisconnected();
+void DiagnosticsBootScan(DWORD pass, DWORD tier, DWORD unrec_entries,
+                         DWORD detail, DWORD attached);
+void DiagnosticsGuideUi(DWORD stage, DWORD status);
 void DiagnosticsTick();
 bool DiagnosticsSettingsPath(char* output, DWORD capacity);

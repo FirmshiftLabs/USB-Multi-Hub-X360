@@ -112,9 +112,9 @@ typedef struct _XUIClass {
   LPCWSTR szBaseClassName;
   LPCWSTR szClassFlags;
   struct {
+    XUIObjectProcFn ObjectProc;
     XUIObjectCreateInstanceFn CreateInstance;
     XUIObjectDestroyInstanceFn DestroyInstance;
-    XUIObjectProcFn ObjectProc;
   } Methods;
   DWORD reserved[3];
 } XUIClass;

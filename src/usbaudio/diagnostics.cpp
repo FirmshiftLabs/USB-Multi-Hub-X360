@@ -9,6 +9,7 @@
 #include <string.h>
 
 extern "C" volatile DWORD UsbAudioActivationDiagnostic[16];
+extern "C" volatile DWORD UsbAudioHwVolumeApplied;
 
 namespace {
 
@@ -26,6 +27,8 @@ enum EventType {
   kEventFailure = 5,
   kEventStreaming = 6,
   kEventDisconnected = 7,
+  kEventBootScan = 8,
+  kEventGuideUi = 9,
 };
 
 struct Event {
@@ -256,11 +259,21 @@ static void WriteEvent(HANDLE file, const Event& event) {
       break;
     case kEventStreaming:
       DiagPrintf(file,
-          "tick=%lu event=streaming hw_vol_set=%lu hw_vol_max=0x%04lx hw_vol_err=0x%08lx\n",
-          event.tick, v[0], v[1], v[2]);
+          "tick=%lu event=streaming hw_vol_set=%lu hw_vol_max=0x%04lx hw_vol_cur=0x%04lx hw_vol_err=0x%08lx\n",
+          event.tick, v[0], v[1], v[3], v[2]);
       break;
     case kEventDisconnected:
       DiagPrintf(file, "tick=%lu event=disconnected\n", event.tick);
+      break;
+    case kEventBootScan:
+      DiagPrintf(file,
+          "tick=%lu event=boot_scan pass=%lu tier=%lu unrec_entries=%lu detail=0x%08lx attached=%lu\n",
+          event.tick, v[0], v[1], v[2], v[3], v[4]);
+      break;
+    case kEventGuideUi:
+      DiagPrintf(file,
+          "tick=%lu event=guide_ui stage=%lu status=0x%08lx\n",
+          event.tick, v[0], v[1]);
       break;
   }
 }
@@ -393,14 +406,26 @@ void DiagnosticsFailure(DWORD error, DWORD stage, DWORD request,
 }
 
 void DiagnosticsStreaming() {
-  DWORD values[3] = {
+  DWORD values[4] = {
     UsbAudioActivationDiagnostic[13],
     UsbAudioActivationDiagnostic[14],
     UsbAudioActivationDiagnostic[12],
+    UsbAudioHwVolumeApplied,
   };
-  Queue(kEventStreaming, values, 3, 0, 0);
+  Queue(kEventStreaming, values, 4, 0, 0);
 }
 void DiagnosticsDisconnected() { Queue(kEventDisconnected, 0, 0, 0, 0); }
+
+void DiagnosticsBootScan(DWORD pass, DWORD tier, DWORD unrec_entries,
+                         DWORD detail, DWORD attached) {
+  DWORD values[5] = {pass, tier, unrec_entries, detail, attached};
+  Queue(kEventBootScan, values, 5, 0, 0);
+}
+
+void DiagnosticsGuideUi(DWORD stage, DWORD status) {
+  DWORD values[2] = {stage, status};
+  Queue(kEventGuideUi, values, 2, 0, 0);
+}
 
 void DiagnosticsTick() {
   if (!g_initialized) return;

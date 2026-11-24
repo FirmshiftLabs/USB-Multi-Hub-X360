@@ -7,6 +7,7 @@
 #include <string.h>
 
 extern "C" void ua_thunk_usb_run_domain(void);
+extern "C" void ua_thunk_usb_run_unattached(void);
 extern "C" void ua_thunk_usb_execute(void);
 extern "C" void ua_thunk_usb_rearm_domain(void);
 extern "C" void ua_thunk_usb_close_complete(void);
@@ -90,6 +91,13 @@ static VOID RunInDomainImpl(void*, void* context, void*, void*) {
   r->result = 0;
 }
 
+static VOID RunUnattachedInDomainImpl(void*, void* context, void*, void*) {
+  DomainRequest* r = (DomainRequest*)context;
+  if (!InDomain() || !g_api || g_cleanup.begun()) { r->result = -1; return; }
+  r->routine(r->context);
+  r->result = 0;
+}
+
 static VOID ExecuteImpl(void*, void* context, void*, void*) {
   Request* r = (Request*)context;
   UsbAudioDiagnostic[61] = Context();
@@ -141,6 +149,9 @@ LONG Dispatch(Operation op, void* handle, void* transfer, WORD* lengths,
 
 extern "C" VOID ua_usb_run_domain(void* a, void* b, void* c, void* d) {
   RunInDomainImpl(a, b, c, d);
+}
+extern "C" VOID ua_usb_run_unattached(void* a, void* b, void* c, void* d) {
+  RunUnattachedInDomainImpl(a, b, c, d);
 }
 extern "C" VOID ua_usb_execute(void* a, void* b, void* c, void* d) {
   ExecuteImpl(a, b, c, d);
@@ -335,6 +346,14 @@ LONG UsbTransportRun(UsbDomainRoutine routine, void* context) {
   if (!routine || !g_dispatch || CurrentIrql() != 0) return -3;
   DomainRequest r = { routine, context, -4 };
   LONG status = g_dispatch((DpcRoutine)ua_thunk_usb_run_domain, &r,
+                           g_processor, 0, 0);
+  return status < 0 ? status : r.result;
+}
+
+LONG UsbTransportRunUnattached(UsbDomainRoutine routine, void* context) {
+  if (!routine || !g_dispatch || CurrentIrql() != 0) return -3;
+  DomainRequest r = { routine, context, -4 };
+  LONG status = g_dispatch((DpcRoutine)ua_thunk_usb_run_unattached, &r,
                            g_processor, 0, 0);
   return status < 0 ? status : r.result;
 }

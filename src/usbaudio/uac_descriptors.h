@@ -3,6 +3,7 @@
 #define USB_AUDIO360_UAC_DESCRIPTORS_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 // Portable discovery only: no USB requests, kernel types, allocation or I/O.
 // A discovered format is NOT permission to start streaming. UAC2 rates and
@@ -72,6 +73,15 @@ unsigned FindPlaybackFeatureUnits(
     PlaybackFeatureUnit* out_units, unsigned capacity);
 bool ControlReadable(Byte controls, unsigned selector);
 bool ControlWritable(Byte controls, unsigned selector);
+
+// In UAC1/UAC2 signed 8.8 dB (1/256 dB per LSB), 0x0000 is 0.0 dB unity
+// gain and positive values >= +1.0 dB (e.g. 0x0500 = +5.0 dB on HyperX
+// Cloud II) apply hardware boost/clipping. Vendor 0..100 / 0..255 scales
+// (e.g. 0x0064 on GameSir G7 Pro) and <= 0 dB maxima remain at raw_max.
+inline uint16_t SelectInitialHardwareVolume(uint16_t raw_max) {
+  if ((int16_t)raw_max > 0x00FF) return 0x0000u;
+  return raw_max;
+}
 
 // available is the actual received byte count, NOT the allocation size.
 // On any error count is zero and callers must discard all output entries.

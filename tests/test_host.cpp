@@ -55,6 +55,9 @@ int main(void) {
     assert(offsetof(XUIElementPropVal, szVal) == 4);
     assert(sizeof(XUIClass) == 40);
     assert(offsetof(XUIClass, Methods) == 16);
+    assert(offsetof(XUIClass, Methods.ObjectProc) == 16);
+    assert(offsetof(XUIClass, Methods.CreateInstance) == 20);
+    assert(offsetof(XUIClass, Methods.DestroyInstance) == 24);
     assert(sizeof(XUIMessage) == 20);
     assert(offsetof(XUIMessage, cbSize) == 0);
     assert(offsetof(XUIMessage, dwMessage) == 4);
@@ -68,6 +71,10 @@ int main(void) {
     assert(offsetof(XUINotify, pvData) == 12);
   }
   // Host-width-independent ABI order & message helper checks
+  assert(offsetof(XUIClass, Methods.ObjectProc) <
+         offsetof(XUIClass, Methods.CreateInstance));
+  assert(offsetof(XUIClass, Methods.CreateInstance) <
+         offsetof(XUIClass, Methods.DestroyInstance));
   assert(offsetof(XUIMessage, cbData) < offsetof(XUIMessage, pvData));
   assert(offsetof(XUINotify, cbData) < offsetof(XUINotify, pvData));
   {
@@ -369,6 +376,16 @@ int main(void) {
     unsigned cnt_u2 = uac::FindPlaybackFeatureUnits(uac2_cfg, sizeof(uac2_cfg), 0, 2, 1, out_u2, 4);
     assert(cnt_u2 == 1);
     assert(out_u2[0].id == 9 && out_u2[0].mute_mask == 0x01 && out_u2[0].volume_mask == 0x07);
+  }
+
+  // 10. Initial hardware Feature Unit volume clamping (8.8 dB boost vs 0..100 scale)
+  {
+    assert(uac::SelectInitialHardwareVolume(0x0064u) == 0x0064u);
+    assert(uac::SelectInitialHardwareVolume(0x00FFu) == 0x00FFu);
+    assert(uac::SelectInitialHardwareVolume(0x0100u) == 0x0000u);
+    assert(uac::SelectInitialHardwareVolume(0x0500u) == 0x0000u);
+    assert(uac::SelectInitialHardwareVolume(0x0000u) == 0x0000u);
+    assert(uac::SelectInitialHardwareVolume(0xFE00u) == 0xFE00u);
   }
 
   printf("ALL_HOST_TESTS_PASSED\n");

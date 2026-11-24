@@ -21,6 +21,9 @@ LONG UsbTransportIsoch(void* handle, void* transfer, WORD* lengths);
 // Passive caller: run a bounded, nonblocking operation in the USB domain.
 typedef void (*UsbDomainRoutine)(void*);
 LONG UsbTransportRun(UsbDomainRoutine routine, void* context);
+// Passive caller: run a bounded, nonblocking operation in the USB domain
+// before a device is attached (e.g. boot port rescan).
+LONG UsbTransportRunUnattached(UsbDomainRoutine routine, void* context);
 // USB-domain only: no blocking dispatch. Same ownership and stop checks.
 LONG UsbTransportIsochInDomain(void* handle, void* transfer, WORD* lengths);
 // Called by completion callbacks before publishing their copied results.

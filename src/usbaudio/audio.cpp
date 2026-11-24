@@ -48,6 +48,7 @@ extern "C" volatile DWORD UsbAudioDiagnostic[64] = {0};
 extern "C" volatile DWORD UsbAudioControlDiagnostic[16] = {0};
 extern "C" volatile DWORD UsbAudioToneDiagnostic[16] = {0};
 extern "C" volatile DWORD UsbAudioActivationDiagnostic[16] = {0};
+extern "C" volatile DWORD UsbAudioHwVolumeApplied = 0;
 extern "C" volatile DWORD UsbAudioCleanupDiagnostic[16] = {0};
 // First 32 setup requests, eight words each; never wraps or owns USB storage.
 extern "C" volatile DWORD UsbAudioSetupTrace[256] = {0};
@@ -444,6 +445,7 @@ static void ResetDeviceState() {
   UsbAudioActivationDiagnostic[12] = 0;
   UsbAudioActivationDiagnostic[13] = 0;
   UsbAudioActivationDiagnostic[14] = 0;
+  UsbAudioHwVolumeApplied = 0;
   g_uac1_rate_programmed = false;
   g_uac1_rate_fallback = false;
   g_capture_supported = false;
@@ -785,6 +787,7 @@ static bool SelectProfile(DWORD received) {
     UsbAudioActivationDiagnostic[12] = 0;
     UsbAudioActivationDiagnostic[13] = 0;
     UsbAudioActivationDiagnostic[14] = 0;
+    UsbAudioHwVolumeApplied = 0;
     uac::PlaybackFeatureUnit hw_fus[uac::kMaxPlaybackFeatureUnits];
     unsigned hw_fu_count = uac::FindPlaybackFeatureUnits(
         g_configuration_descriptor, received, f.control_interface, f.version,
@@ -1597,9 +1600,11 @@ static void CompleteHwControl(LONG status, DWORD received) {
       IssueNextHwControlOrContinue();
       return;
     }
+    WORD target_cur = uac::SelectInitialHardwareVolume(raw_max);
     UsbAudioActivationDiagnostic[14] = raw_max;
-    g_control_data[0] = (BYTE)(raw_max & 0xFFu);
-    g_control_data[1] = (BYTE)(raw_max >> 8);
+    UsbAudioHwVolumeApplied = target_cur;
+    g_control_data[0] = (BYTE)(target_cur & 0xFFu);
+    g_control_data[1] = (BYTE)(target_cur >> 8);
     QueueControl(0x21, 0x01 /* SET_CUR */,
                  (WORD)(0x0200u | g_hw_active_channel),
                  ((WORD)g_hw_active_unit << 8) |
