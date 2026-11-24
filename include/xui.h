@@ -64,8 +64,8 @@ typedef struct _XUIMessage {
   DWORD cbSize;
   DWORD dwMessage;
   BOOL bHandled;
-  PVOID pvData;
   DWORD cbData;
+  PVOID pvData;
 } XUIMessage;
 
 typedef struct _XUIMessageInit {

@@ -56,7 +56,44 @@ int main(void) {
     assert(sizeof(XUIClass) == 40);
     assert(offsetof(XUIClass, Methods) == 16);
     assert(sizeof(XUIMessage) == 20);
+    assert(offsetof(XUIMessage, cbSize) == 0);
+    assert(offsetof(XUIMessage, dwMessage) == 4);
+    assert(offsetof(XUIMessage, bHandled) == 8);
+    assert(offsetof(XUIMessage, cbData) == 12);
+    assert(offsetof(XUIMessage, pvData) == 16);
     assert(sizeof(XUINotify) == 16);
+    assert(offsetof(XUINotify, dwNotify) == 0);
+    assert(offsetof(XUINotify, hObjSource) == 4);
+    assert(offsetof(XUINotify, cbData) == 8);
+    assert(offsetof(XUINotify, pvData) == 12);
+  }
+  // Host-width-independent ABI order & message helper checks
+  assert(offsetof(XUIMessage, cbData) < offsetof(XUIMessage, pvData));
+  assert(offsetof(XUINotify, cbData) < offsetof(XUINotify, pvData));
+  {
+    XUIMessage msg;
+    XUIMessageInit init_data;
+    int sentinel = 0x12345678;
+    XuiMessageInit(&msg, &init_data, &sentinel);
+    assert(msg.cbSize == sizeof(XUIMessage));
+    assert(msg.dwMessage == XM_INIT);
+    assert(msg.cbData == sizeof(XUIMessageInit));
+    assert(msg.pvData == &init_data);
+    assert(init_data.pvInitData == &sentinel);
+
+    XUIMessageSetCheckState chk_data;
+    XuiMessageSetCheckstate(&msg, &chk_data, TRUE);
+    assert(msg.dwMessage == XM_SET_CHECKSTATE);
+    assert(msg.cbData == sizeof(XUIMessageSetCheckState));
+    assert(msg.pvData == &chk_data);
+    assert(chk_data.bChecked == TRUE);
+
+    XUIMessageGetBackScene back_data;
+    XuiMessageGetBackScene(&msg, &back_data);
+    assert(msg.dwMessage == XM_GET_BACKSCENE);
+    assert(msg.cbData == sizeof(XUIMessageGetBackScene));
+    assert(msg.pvData == &back_data);
+    assert(back_data.hBackScene == NULL);
   }
   assert(sizeof(XUIFigurePoint) == 28);
   assert(sizeof(CRITICAL_SECTION) == 28);
