@@ -7,6 +7,8 @@
 #include <string.h>
 
 #include "hub_config.h"
+#include "downmix_51.h"
+#include "isoch_result.h"
 #include "settings_ini.h"
 #include "uac_clock.h"
 #include "uac_descriptors.h"
@@ -386,6 +388,160 @@ int main(void) {
     assert(uac::SelectInitialHardwareVolume(0x0500u) == 0x0000u);
     assert(uac::SelectInitialHardwareVolume(0x0000u) == 0x0000u);
     assert(uac::SelectInitialHardwareVolume(0xFE00u) == 0xFE00u);
+
+    assert(uac::SelectInitialCaptureHardwareVolume(0x0064u) == 0x0064u);
+    assert(uac::SelectInitialCaptureHardwareVolume(0x0400u) == 0x0000u);
+    assert(uac::SelectInitialCaptureHardwareVolume(0x0600u) == 0x0600u);
+    assert(uac::SelectInitialCaptureHardwareVolume(0x1700u) == 0x0600u);
+    assert(uac::SelectInitialCaptureHardwareVolume(0xFE00u) == 0xFE00u);
+  }
+
+  // 11. UAC1/UAC2 capture Feature Unit graph discovery (G7 Pro, HyperX Cloud II, UAC2)
+  {
+    // G7 Pro UAC1: IT 2 (0x0402) -> FU 10 (0x03) -> OT 4 (0x0101)
+    const uint8_t g7_cfg[] = {
+        9, 2, 89, 0, 1, 1, 0, 0x80, 50,
+        9, 4, 2, 0, 0, 1, 1, 0, 0,
+        10, 0x24, 1, 0x00, 0x01, 45, 0, 2, 3, 4,
+        12, 0x24, 2, 1, 0x01, 0x01, 0, 2, 0x03, 0x00, 0, 0,
+        10, 0x24, 6, 9, 1, 1, 0x03, 0x00, 0x00, 0,
+        9, 0x24, 3, 3, 0x02, 0x04, 0, 9, 0,
+        12, 0x24, 2, 2, 0x02, 0x04, 0, 1, 0x00, 0x00, 0, 0,
+        9, 0x24, 6, 10, 2, 1, 0x03, 0x00, 0,
+        9, 0x24, 3, 4, 0x01, 0x01, 0, 10, 0,
+    };
+    uac::PlaybackFeatureUnit cap_g7[uac::kMaxCaptureFeatureUnits];
+    unsigned cnt_g7 = uac::FindCaptureFeatureUnits(g7_cfg, sizeof(g7_cfg), 2, 1, 4, cap_g7, 4);
+    assert(cnt_g7 == 1);
+    assert(cap_g7[0].id == 10 && cap_g7[0].mute_mask == 0x01 && cap_g7[0].volume_mask == 0x01);
+
+    // Real HyperX Cloud II (03f0:0b92) AC topology:
+    //   Capture:  IT 1 (0x0402) -> FU 2 (ch0=0x01 Mute, ch1=0x02 Vol, ch2=0x02 Vol) -> OT 3 (0x0101)
+    //   Playback: IT 4 (0x0101) -> FU 5 (0x01,0x02,0x02) -> OT 6 (0x0402)
+    const uint8_t hyperx_real[] = {
+        9, 2, 90, 0, 1, 1, 0, 0xa0, 50,
+        9, 4, 0, 0, 0, 1, 1, 0, 0,
+        10, 0x24, 1, 0x00, 0x01, 0x48, 0, 2, 1, 2,
+        12, 0x24, 2, 1, 0x02, 0x04, 0, 2, 0x03, 0x00, 0, 0,
+        10, 0x24, 6, 2, 1, 1, 0x01, 0x02, 0x02, 0,
+        9, 0x24, 3, 3, 0x01, 0x01, 0, 2, 0,
+        12, 0x24, 2, 4, 0x01, 0x01, 0, 2, 0x03, 0x00, 0, 0,
+        10, 0x24, 6, 5, 4, 1, 0x01, 0x02, 0x02, 0,
+        9, 0x24, 3, 6, 0x02, 0x04, 0, 5, 0,
+    };
+    uac::PlaybackFeatureUnit cap_hx[uac::kMaxCaptureFeatureUnits];
+    unsigned cnt_hx = uac::FindCaptureFeatureUnits(hyperx_real, sizeof(hyperx_real), 0, 1, 3, cap_hx, 4);
+    assert(cnt_hx == 1);
+    assert(cap_hx[0].id == 2 && cap_hx[0].mute_mask == 0x01 && cap_hx[0].volume_mask == 0x06);
+
+    // C-Media sidetone mixer topology: capture must include FU 10 only, excluding sidetone FU 7 and playback FU 9
+    const uint8_t sidetone_cfg[] = {
+        9, 2, 110, 0, 1, 1, 0, 0x80, 50,
+        9, 4, 0, 0, 0, 1, 1, 0, 0,
+        10, 0x24, 1, 0x00, 0x01, 92, 0, 2, 1, 2,
+        12, 0x24, 2, 1, 0x01, 0x01, 0, 2, 0x03, 0x00, 0, 0,
+        12, 0x24, 2, 2, 0x01, 0x02, 0, 1, 0x01, 0x00, 0, 0,
+        9, 0x24, 6, 7, 2, 1, 0x03, 0x00, 0,
+        12, 0x24, 4, 8, 2, 1, 7, 2, 0x03, 0x00, 0x00, 0,
+        10, 0x24, 6, 9, 8, 1, 0x01, 0x02, 0x02, 0,
+        9, 0x24, 3, 3, 0x02, 0x03, 0, 9, 0,
+        9, 0x24, 6, 10, 2, 1, 0x03, 0x00, 0,
+        9, 0x24, 3, 4, 0x01, 0x01, 0, 10, 0,
+    };
+    uac::PlaybackFeatureUnit cap_st[uac::kMaxCaptureFeatureUnits];
+    unsigned cnt_st = uac::FindCaptureFeatureUnits(sidetone_cfg, sizeof(sidetone_cfg), 0, 1, 4, cap_st, 4);
+    assert(cnt_st == 1 && cap_st[0].id == 10);
+
+    // UAC2 capture: IT 2 (0x0201) -> FU 11 (master 0x0F) -> OT 4 (0x0101)
+    const uint8_t uac2_cap[] = {
+        9, 2, 66, 0, 1, 1, 0, 0x80, 50,
+        9, 4, 0, 0, 0, 1, 1, 0x20, 0,
+        9, 0x24, 1, 0x00, 0x02, 0x08, 48, 0, 0,
+        17, 0x24, 2, 2, 0x01, 0x02, 0, 10, 1, 0x01, 0x00, 0x00, 0x00, 0, 0, 0, 0,
+        10, 0x24, 6, 11, 2, 0x0F, 0, 0, 0, 0,
+        12, 0x24, 3, 4, 0x01, 0x01, 0, 11, 10, 0, 0, 0,
+    };
+    uac::PlaybackFeatureUnit cap_u2[uac::kMaxCaptureFeatureUnits];
+    unsigned cnt_u2 = uac::FindCaptureFeatureUnits(uac2_cap, sizeof(uac2_cap), 0, 2, 4, cap_u2, 4);
+    assert(cnt_u2 == 1 && cap_u2[0].id == 11 && cap_u2[0].mute_mask == 0x01 && cap_u2[0].volume_mask == 0x01);
+  }
+
+  // 12. OHCI short-packet (DataUnderrun 0xc0050003) acceptance for HyperX 192/200 mic transfers
+  {
+    assert(usb_transport::IsochInSucceeded(0xc0050003UL, 192, 200));
+    assert(usb_transport::IsochInSucceeded(0xc0050003UL, 0, 200));
+    assert(usb_transport::IsochInSucceeded(0, 96, 96));
+    assert(!usb_transport::IsochInSucceeded(0xc0050003UL, 204, 200));
+    assert(!usb_transport::IsochInSucceeded(0xc005100eUL, 0, 200));
+  }
+
+  // 13. ITU-R BS.775 5.1 -> Stereo downmix & NaN/Inf/silent safety
+  {
+    float buf[6 * 256];
+    memset(buf, 0, sizeof(buf));
+    buf[0] = 0.25f;
+    buf[256] = -0.35f;
+    float l = 0.0f, r = 0.0f;
+    uac::Downmix51SampleToStereo(buf, 0, true, &l, &r);
+    assert(fabsf(l - 0.25f) < 1e-6f && fabsf(r - (-0.35f)) < 1e-6f);
+
+    // 5.1 content: Center + Surround L/R mixed; LFE excluded
+    buf[0] = 0.1f;
+    buf[256] = -0.1f;
+    buf[512] = 0.4f;   // Center
+    buf[768] = 0.9f;   // LFE (must not muddy headphones)
+    buf[1024] = 0.2f;  // LS
+    buf[1280] = -0.2f; // RS
+    uac::Downmix51SampleToStereo(buf, 0, true, &l, &r);
+    float expected_l = 0.1f + 0.4f * 0.70710678f + 0.2f * 0.70710678f;
+    float expected_r = -0.1f + 0.4f * 0.70710678f - 0.2f * 0.70710678f;
+    assert(fabsf(l - expected_l) < 1e-5f && fabsf(r - expected_r) < 1e-5f);
+
+    // Downmix disabled passes L/R only
+    uac::Downmix51SampleToStereo(buf, 0, false, &l, &r);
+    assert(fabsf(l - 0.1f) < 1e-6f && fabsf(r - (-0.1f)) < 1e-6f);
+
+    // NaN / Inf / out-of-range garbage in C/LS must not poison stereo output
+    uint32_t nan_bits = 0x7FC00000u, inf_bits = 0x7F800000u;
+    memcpy(&buf[512], &nan_bits, 4);
+    memcpy(&buf[1024], &inf_bits, 4);
+    buf[1280] = 500.0f;
+    uac::Downmix51SampleToStereo(buf, 0, true, &l, &r);
+    assert(fabsf(l - 0.1f) < 1e-6f && fabsf(r - (-0.1f)) < 1e-6f);
+  }
+
+  // 14. Audio INI options & VID:PID filtering
+  {
+    struct hub_config cfg;
+    HubConfigParseBuffer(NULL, 0, &cfg);
+    assert(cfg.enable_stereo_downmix == 1);
+    assert(cfg.ignore_gamepad_usb_audio == 0);
+    assert(HubConfigShouldClaimAudioDevice(0x3537, 0x105F, &cfg) == 1);
+    assert(HubConfigShouldClaimAudioDevice(0x03F0, 0x0B92, &cfg) == 1);
+
+    const char* ini_ext =
+        "[Audio]\n"
+        "EnableStereoDownmix=0\n"
+        "IgnoreGamepadUsbAudio=1\n";
+    HubConfigParseBuffer(ini_ext, strlen(ini_ext), &cfg);
+    assert(cfg.enable_stereo_downmix == 0);
+    assert(cfg.ignore_gamepad_usb_audio == 1);
+    assert(HubConfigShouldClaimAudioDevice(0x3537, 0x105F, &cfg) == 0);
+    assert(HubConfigShouldClaimAudioDevice(0x3537, 0x10A9, &cfg) == 0);
+    assert(HubConfigShouldClaimAudioDevice(0x03F0, 0x0B92, &cfg) == 1);
+
+    const char* ini_pref =
+        "PreferredAudioVidPid = 03f0:0b92 ; HyperX only\n"
+        "IgnoredAudioVidPid = 045e:02fe\n";
+    HubConfigParseBuffer(ini_pref, strlen(ini_pref), &cfg);
+    assert(cfg.preferred_audio_vid == 0x03F0u && cfg.preferred_audio_pid == 0x0B92u);
+    assert(HubConfigShouldClaimAudioDevice(0x03F0, 0x0B92, &cfg) == 1);
+    assert(HubConfigShouldClaimAudioDevice(0x3537, 0x105F, &cfg) == 0);
+
+    const char* ini_ign = "IgnoredAudioVidPid = 0x3537:0x105f\n";
+    HubConfigParseBuffer(ini_ign, strlen(ini_ign), &cfg);
+    assert(HubConfigShouldClaimAudioDevice(0x3537, 0x105F, &cfg) == 0);
+    assert(HubConfigShouldClaimAudioDevice(0x03F0, 0x0B92, &cfg) == 1);
   }
 
   printf("ALL_HOST_TESTS_PASSED\n");

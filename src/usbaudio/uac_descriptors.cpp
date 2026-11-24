@@ -307,33 +307,36 @@ bool FindClock(const Byte* b, size_t available, Byte control, Byte id,
   return true;
 }
 
-unsigned FindPlaybackFeatureUnits(const Byte* b, size_t available,
-                                  Byte control, Byte version,
-                                  Byte streaming_input_terminal,
-                                  PlaybackFeatureUnit* out_units,
-                                  unsigned capacity) {
-  if (!out_units || !capacity || !streaming_input_terminal ||
-      (version != 1 && version != 2))
-    return 0;
+namespace {
+struct TopologyEdge { Byte src, dst; };
+const unsigned kMaxTopologyEdges = 128;
+const unsigned kMaxTopologyUnits = 32;
+
+struct AcTopology {
+  TopologyEdge edges[kMaxTopologyEdges];
+  unsigned edge_count;
+  PlaybackFeatureUnit fus[kMaxTopologyUnits];
+  unsigned fu_count;
+  Byte mic_its[kMaxTopologyUnits];
+  unsigned mic_it_count;
+  Byte speaker_ots[kMaxTopologyUnits];
+  unsigned speaker_count;
+  bool capture_stream_ot_valid;
+};
+
+void AddEdge(AcTopology* t, Byte src, Byte dst) {
+  if (!src || !dst || t->edge_count >= kMaxTopologyEdges) return;
+  t->edges[t->edge_count].src = src;
+  t->edges[t->edge_count].dst = dst;
+  ++t->edge_count;
+}
+
+bool CollectAcTopology(const Byte* b, size_t available, Byte control,
+                       Byte version, Byte capture_stream_ot, AcTopology* t) {
+  memset(t, 0, sizeof(*t));
+  if (version != 1 && version != 2) return false;
   size_t total = 0;
-  if (!Validate(b, available, &total)) return 0;
-
-  struct Edge { Byte src, dst; };
-  const unsigned kMaxEdges = 128;
-  const unsigned kMaxUnits = 32;
-  Edge edges[kMaxEdges];
-  unsigned edge_count = 0;
-  PlaybackFeatureUnit fus[kMaxUnits];
-  unsigned fu_count = 0;
-  Byte speaker_ots[kMaxUnits];
-  unsigned speaker_count = 0;
-
-  auto add_edge = [&](Byte src, Byte dst) {
-    if (!src || !dst || edge_count >= kMaxEdges) return;
-    edges[edge_count].src = src;
-    edges[edge_count].dst = dst;
-    ++edge_count;
-  };
+  if (!Validate(b, available, &total)) return false;
 
   bool in_ac = false;
   for (size_t o = b[0]; o < total; o += b[o]) {
@@ -348,23 +351,33 @@ unsigned FindPlaybackFeatureUnits(const Byte* b, size_t available,
     const Byte id = p[3];
     if (!id) continue;
 
-    if (subtype == 0x03) {  // OUTPUT_TERMINAL
+    if (subtype == 0x02) {  // INPUT_TERMINAL
+      const unsigned min_len = version == 2 ? 17u : 12u;
+      if (p[0] >= min_len && Read16(p + 4) != 0x0101u &&
+          t->mic_it_count < kMaxTopologyUnits) {
+        t->mic_its[t->mic_it_count++] = id;
+      }
+    } else if (subtype == 0x03) {  // OUTPUT_TERMINAL
       const unsigned min_len = version == 2 ? 12u : 9u;
       if (p[0] >= min_len) {
-        add_edge(p[7], id);
-        if (Read16(p + 4) != 0x0101u && speaker_count < kMaxUnits)
-          speaker_ots[speaker_count++] = id;
+        AddEdge(t, p[7], id);
+        if (Read16(p + 4) != 0x0101u) {
+          if (t->speaker_count < kMaxTopologyUnits)
+            t->speaker_ots[t->speaker_count++] = id;
+        } else if (capture_stream_ot && id == capture_stream_ot) {
+          t->capture_stream_ot_valid = true;
+        }
       }
-    } else if (subtype == 0x04 || subtype == 0x05) {  // MIXER_UNIT / SELECTOR_UNIT
+    } else if (subtype == 0x04 || subtype == 0x05) {  // MIXER / SELECTOR
       if (p[0] >= 5) {
         unsigned pins = p[4];
         if (p[0] >= 5u + pins) {
-          for (unsigned k = 0; k < pins; ++k) add_edge(p[5 + k], id);
+          for (unsigned k = 0; k < pins; ++k) AddEdge(t, p[5 + k], id);
         }
       }
     } else if (subtype == 0x06) {  // FEATURE_UNIT
       if (p[0] < 5) continue;
-      add_edge(p[4], id);
+      AddEdge(t, p[4], id);
       PlaybackFeatureUnit fu = {};
       fu.id = id;
       if (version == 1 && p[0] >= 7) {
@@ -390,50 +403,92 @@ unsigned FindPlaybackFeatureUnits(const Byte* b, size_t available,
             fu.volume_mask |= (Byte)(1u << ch);
         }
       }
-      if ((fu.mute_mask || fu.volume_mask) && fu_count < kMaxUnits)
-        fus[fu_count++] = fu;
+      if ((fu.mute_mask || fu.volume_mask) && t->fu_count < kMaxTopologyUnits)
+        t->fus[t->fu_count++] = fu;
     } else if (version == 2 && subtype == 0x07) {  // UAC2 EFFECT_UNIT
-      if (p[0] >= 7) add_edge(p[6], id);
+      if (p[0] >= 7) AddEdge(t, p[6], id);
     } else if ((version == 1 && (subtype == 0x07 || subtype == 0x08)) ||
                (version == 2 && (subtype == 0x08 || subtype == 0x09))) {
       // PROCESSING_UNIT / EXTENSION_UNIT
       if (p[0] >= 7) {
         unsigned pins = p[6];
         if (p[0] >= 7u + pins) {
-          for (unsigned k = 0; k < pins; ++k) add_edge(p[7 + k], id);
+          for (unsigned k = 0; k < pins; ++k) AddEdge(t, p[7 + k], id);
         }
       }
     }
   }
+  return t->fu_count > 0;
+}
 
-  if (!fu_count || !speaker_count) return 0;
-
-  bool from_stream[256];
-  bool to_speaker[256];
-  memset(from_stream, 0, sizeof(from_stream));
-  memset(to_speaker, 0, sizeof(to_speaker));
-  from_stream[streaming_input_terminal] = true;
-  for (unsigned i = 0; i < speaker_count; ++i) to_speaker[speaker_ots[i]] = true;
-
-  for (unsigned step = 0; step < edge_count; ++step) {
+void PropagateGraph(const AcTopology& t, bool forward[256],
+                    bool backward[256]) {
+  for (unsigned step = 0; step < t.edge_count; ++step) {
     bool changed = false;
-    for (unsigned e = 0; e < edge_count; ++e) {
-      if (from_stream[edges[e].src] && !from_stream[edges[e].dst]) {
-        from_stream[edges[e].dst] = true;
+    for (unsigned e = 0; e < t.edge_count; ++e) {
+      if (forward[t.edges[e].src] && !forward[t.edges[e].dst]) {
+        forward[t.edges[e].dst] = true;
         changed = true;
       }
-      if (to_speaker[edges[e].dst] && !to_speaker[edges[e].src]) {
-        to_speaker[edges[e].src] = true;
+      if (backward[t.edges[e].dst] && !backward[t.edges[e].src]) {
+        backward[t.edges[e].src] = true;
         changed = true;
       }
     }
     if (!changed) break;
   }
+}
+}  // namespace
+
+unsigned FindPlaybackFeatureUnits(const Byte* b, size_t available,
+                                  Byte control, Byte version,
+                                  Byte streaming_input_terminal,
+                                  PlaybackFeatureUnit* out_units,
+                                  unsigned capacity) {
+  if (!out_units || !capacity || !streaming_input_terminal) return 0;
+  AcTopology t;
+  if (!CollectAcTopology(b, available, control, version, 0, &t) ||
+      !t.speaker_count)
+    return 0;
+
+  bool from_stream[256] = {};
+  bool to_speaker[256] = {};
+  from_stream[streaming_input_terminal] = true;
+  for (unsigned i = 0; i < t.speaker_count; ++i)
+    to_speaker[t.speaker_ots[i]] = true;
+  PropagateGraph(t, from_stream, to_speaker);
 
   unsigned out_count = 0;
-  for (unsigned i = 0; i < fu_count && out_count < capacity; ++i) {
-    Byte id = fus[i].id;
-    if (from_stream[id] && to_speaker[id]) out_units[out_count++] = fus[i];
+  for (unsigned i = 0; i < t.fu_count && out_count < capacity; ++i) {
+    Byte id = t.fus[i].id;
+    if (from_stream[id] && to_speaker[id]) out_units[out_count++] = t.fus[i];
+  }
+  return out_count;
+}
+
+unsigned FindCaptureFeatureUnits(const Byte* b, size_t available,
+                                 Byte control, Byte version,
+                                 Byte capture_streaming_output_terminal,
+                                 PlaybackFeatureUnit* out_units,
+                                 unsigned capacity) {
+  if (!out_units || !capacity || !capture_streaming_output_terminal) return 0;
+  AcTopology t;
+  if (!CollectAcTopology(b, available, control, version,
+                         capture_streaming_output_terminal, &t) ||
+      !t.mic_it_count || !t.capture_stream_ot_valid)
+    return 0;
+
+  bool from_mic[256] = {};
+  bool to_capture_stream[256] = {};
+  for (unsigned i = 0; i < t.mic_it_count; ++i) from_mic[t.mic_its[i]] = true;
+  to_capture_stream[capture_streaming_output_terminal] = true;
+  PropagateGraph(t, from_mic, to_capture_stream);
+
+  unsigned out_count = 0;
+  for (unsigned i = 0; i < t.fu_count && out_count < capacity; ++i) {
+    Byte id = t.fus[i].id;
+    if (from_mic[id] && to_capture_stream[id])
+      out_units[out_count++] = t.fus[i];
   }
   return out_count;
 }

@@ -55,6 +55,7 @@ struct ClockEntity {
 };
 
 const unsigned kMaxPlaybackFeatureUnits = 4;
+const unsigned kMaxCaptureFeatureUnits = 4;
 const unsigned kMaxFeatureChannels = 3;
 
 struct PlaybackFeatureUnit {
@@ -71,6 +72,10 @@ unsigned FindPlaybackFeatureUnits(
     const Byte* configuration, size_t available, Byte control_interface,
     Byte version, Byte streaming_input_terminal,
     PlaybackFeatureUnit* out_units, unsigned capacity);
+unsigned FindCaptureFeatureUnits(
+    const Byte* configuration, size_t available, Byte control_interface,
+    Byte version, Byte capture_streaming_output_terminal,
+    PlaybackFeatureUnit* out_units, unsigned capacity);
 bool ControlReadable(Byte controls, unsigned selector);
 bool ControlWritable(Byte controls, unsigned selector);
 
@@ -81,6 +86,16 @@ bool ControlWritable(Byte controls, unsigned selector);
 inline uint16_t SelectInitialHardwareVolume(uint16_t raw_max) {
   if ((int16_t)raw_max > 0x00FF) return 0x0000u;
   return raw_max;
+}
+
+// Microphones often advertise signed 8.8 dB preamp ranges (e.g. +12..+24 dB)
+// or 0..100 vendor scales (e.g. 0x0064 on GameSir G7 Pro). Cap signed dB
+// capture maxima at +6.0 dB (0x0600) or 0 dB (0x0000) to avoid overdrive while
+// keeping <= 0x00FF vendor scales at 100%.
+inline uint16_t SelectInitialCaptureHardwareVolume(uint16_t raw_max) {
+  if ((int16_t)raw_max <= 0x00FF) return raw_max;
+  if ((int16_t)raw_max >= 0x0600) return 0x0600u;
+  return 0x0000u;
 }
 
 // available is the actual received byte count, NOT the allocation size.

@@ -43,12 +43,66 @@ static int parse_bool_val(const char* val, size_t len, int* out) {
   return 0;
 }
 
+static int parse_hex_part(const char* s, size_t len, unsigned short* out) {
+  if (!s || len == 0 || !out) return 0;
+  if (len >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+    s += 2;
+    len -= 2;
+  }
+  if (len == 0 || len > 4) return 0;
+  unsigned val = 0;
+  for (size_t i = 0; i < len; ++i) {
+    char c = s[i];
+    unsigned d = 0;
+    if (c >= '0' && c <= '9') d = (unsigned)(c - '0');
+    else if (c >= 'a' && c <= 'f') d = (unsigned)(c - 'a' + 10);
+    else if (c >= 'A' && c <= 'F') d = (unsigned)(c - 'A' + 10);
+    else return 0;
+    val = (val << 4) | d;
+  }
+  *out = (unsigned short)val;
+  return 1;
+}
+
+static int parse_vid_pid(const char* val, size_t len, unsigned short* vid_out,
+                         unsigned short* pid_out) {
+  if (!val || len == 0 || !vid_out || !pid_out) return 0;
+  if ((len == 1 && val[0] == '0') || ascii_eq_nocase(val, len, "none") ||
+      ascii_eq_nocase(val, len, "off")) {
+    *vid_out = 0;
+    *pid_out = 0;
+    return 1;
+  }
+  size_t colon = len;
+  for (size_t i = 0; i < len; ++i) {
+    if (val[i] == ':') {
+      colon = i;
+      break;
+    }
+  }
+  if (colon == 0 || colon + 1 >= len) return 0;
+  unsigned short v = 0, p = 0;
+  if (!parse_hex_part(val, colon, &v) ||
+      !parse_hex_part(val + colon + 1, len - colon - 1, &p)) {
+    return 0;
+  }
+  *vid_out = v;
+  *pid_out = p;
+  return 1;
+}
+
 void HubConfigParseBuffer(const char* text, size_t length,
                           struct hub_config* out) {
   if (!out) return;
   out->enable_usbd_sec_patch = 1;
   out->enable_usb_audio = 1;
   out->enable_xbox_wireless_adapter = 1;
+  out->enable_stereo_downmix = 1;
+  out->ignore_gamepad_usb_audio = 0;
+  out->preferred_audio_vid = 0;
+  out->preferred_audio_pid = 0;
+  out->ignored_audio_vid = 0;
+  out->ignored_audio_pid = 0;
   if (!text || length == 0) return;
 
   size_t pos = 0;
@@ -119,8 +173,51 @@ void HubConfigParseBuffer(const char* text, size_t length,
       if (parse_bool_val(val, vlen, &flag)) {
         out->enable_xbox_wireless_adapter = flag;
       }
+    } else if (ascii_eq_nocase(key, klen, "EnableStereoDownmix")) {
+      if (parse_bool_val(val, vlen, &flag)) out->enable_stereo_downmix = flag;
+    } else if (ascii_eq_nocase(key, klen, "IgnoreGamepadUsbAudio")) {
+      if (parse_bool_val(val, vlen, &flag)) {
+        out->ignore_gamepad_usb_audio = flag;
+      }
+    } else if (ascii_eq_nocase(key, klen, "PreferredAudioVidPid")) {
+      parse_vid_pid(val, vlen, &out->preferred_audio_vid,
+                    &out->preferred_audio_pid);
+    } else if (ascii_eq_nocase(key, klen, "IgnoredAudioVidPid")) {
+      parse_vid_pid(val, vlen, &out->ignored_audio_vid,
+                    &out->ignored_audio_pid);
     }
   }
+}
+
+int HubConfigShouldClaimAudioDevice(unsigned short vid, unsigned short pid,
+                                    const struct hub_config* cfg) {
+  if (!cfg) return 1;
+  if (cfg->preferred_audio_vid || cfg->preferred_audio_pid) {
+    return (vid == cfg->preferred_audio_vid && pid == cfg->preferred_audio_pid)
+               ? 1
+               : 0;
+  }
+  if ((cfg->ignored_audio_vid || cfg->ignored_audio_pid) &&
+      vid == cfg->ignored_audio_vid && pid == cfg->ignored_audio_pid) {
+    return 0;
+  }
+  if (cfg->ignore_gamepad_usb_audio) {
+    static const unsigned short kGamepadAudioVendors[] = {
+        0x3537u,  // GameSir (G7 Pro ZZZ 105F / Wuchang 10A9)
+        0x045Eu,  // Microsoft Xbox headsets / chatpads
+        0x2DC8u,  // 8BitDo
+        0x20D6u,  // PowerA
+        0x24C6u,  // PowerA / BDA
+        0x0F0Du,  // HORI
+        0x0E6Fu,  // PDP
+    };
+    for (size_t i = 0;
+         i < sizeof(kGamepadAudioVendors) / sizeof(kGamepadAudioVendors[0]);
+         ++i) {
+      if (vid == kGamepadAudioVendors[i]) return 0;
+    }
+  }
+  return 1;
 }
 
 #if !defined(HUB_HOST_BUILD)

@@ -13,6 +13,12 @@ struct hub_config {
   int enable_usbd_sec_patch;
   int enable_usb_audio;
   int enable_xbox_wireless_adapter;
+  int enable_stereo_downmix;
+  int ignore_gamepad_usb_audio;
+  unsigned short preferred_audio_vid;
+  unsigned short preferred_audio_pid;
+  unsigned short ignored_audio_vid;
+  unsigned short ignored_audio_pid;
   int ini_found;
   char plugin_dir_nt[256];
   char ini_path_nt[260];
@@ -21,6 +27,10 @@ struct hub_config {
 // Parses an optional INI buffer into defaults (all modules enabled if missing).
 void HubConfigParseBuffer(const char* text, size_t length,
                           struct hub_config* out);
+
+// Returns non-zero if USB Audio should claim a device with the given VID/PID.
+int HubConfigShouldClaimAudioDevice(unsigned short vid, unsigned short pid,
+                                    const struct hub_config* cfg);
 
 // Resolves plugin directory from hModule->FullDllName (with Hdd/Usb fallbacks)
 // and loads <plugin_dir>\usb_multi_hub.ini if present.

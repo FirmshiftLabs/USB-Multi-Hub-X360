@@ -13,6 +13,7 @@
 #include "xbox_usb_transport.h"
 #include "detour.h"
 #include "hub_coordinator.h"
+#include "hub_config.h"
 #include "usbaudio_module.h"
 
 extern "C" void ua_thunk_add_device_complete(void);
@@ -755,6 +756,17 @@ static bool ProfileForHandle(DeviceHandle* handle, AudioProfile* profile,
   if (!(hcd[0x96] & 2)) {
     if (rejection) *rejection = 8;
     return false;
+  }
+  UsbDeviceDescriptor* device_descriptor =
+      g_get_device_descriptor ? g_get_device_descriptor(handle) : 0;
+  if (device_descriptor) {
+    const BYTE* db = (const BYTE*)device_descriptor;
+    WORD vid = (WORD)(db[8] | (db[9] << 8));
+    WORD pid = (WORD)(db[10] | (db[11] << 8));
+    if (!HubConfigShouldClaimAudioDevice(vid, pid, HubConfigGet())) {
+      if (rejection) *rejection = 9;
+      return false;
+    }
   }
   memset(profile, 0, sizeof(*profile));
   profile->audio_class_version = protocol == 0x20 ? 2 : 1;

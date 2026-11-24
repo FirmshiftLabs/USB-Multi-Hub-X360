@@ -2,7 +2,9 @@
 #include "audio.h"
 #include "settings.h"
 #include "hub_coordinator.h"
+#include "hub_config.h"
 #include "diagnostics.h"
+#include "downmix_51.h"
 #include "xbox_usb_transport.h"
 #include "isoch_result.h"
 #include "stream_test_budget.h"
@@ -49,6 +51,10 @@ extern "C" volatile DWORD UsbAudioControlDiagnostic[16] = {0};
 extern "C" volatile DWORD UsbAudioToneDiagnostic[16] = {0};
 extern "C" volatile DWORD UsbAudioActivationDiagnostic[16] = {0};
 extern "C" volatile DWORD UsbAudioHwVolumeApplied = 0;
+extern "C" volatile DWORD UsbAudioCapHwVolSet = 0;
+extern "C" volatile DWORD UsbAudioCapHwVolMax = 0;
+extern "C" volatile DWORD UsbAudioCapHwVolCur = 0;
+extern "C" volatile DWORD UsbAudioCapHwVolErr = 0;
 extern "C" volatile DWORD UsbAudioCleanupDiagnostic[16] = {0};
 // First 32 setup requests, eight words each; never wraps or owns USB storage.
 extern "C" volatile DWORD UsbAudioSetupTrace[256] = {0};
@@ -243,12 +249,14 @@ enum SetupStage { kHeader, kDescriptor, kConfiguration, kInactive,
                   kVerifyCapture, kNameLanguage, kNameProduct, kNameManufacturer,
                   kHwUnmute, kHwVolumeRange, kHwVolumeSet };
 enum HwControlKind { kHwOpUnmute = 1, kHwOpMaxVolume = 2 };
-struct HwControlOp { BYTE kind, unit_id, channel; };
-static HwControlOp g_hw_ops[24];
+struct HwControlOp { BYTE kind, unit_id, channel, control_if, is_capture; };
+static HwControlOp g_hw_ops[32];
 static unsigned g_hw_op_count = 0;
 static unsigned g_hw_op_index = 0;
 static BYTE g_hw_active_unit = 0;
 static BYTE g_hw_active_channel = 0;
+static BYTE g_hw_active_control_if = 0;
+static BYTE g_hw_active_is_capture = 0;
 static WORD g_name_language = 0;
 static bool g_names_started = false, g_names_abandoned = false;
 static BYTE g_read_feature_id = 0;
@@ -442,10 +450,16 @@ static void ResetDeviceState() {
   g_hw_op_index = 0;
   g_hw_active_unit = 0;
   g_hw_active_channel = 0;
+  g_hw_active_control_if = 0;
+  g_hw_active_is_capture = 0;
   UsbAudioActivationDiagnostic[12] = 0;
   UsbAudioActivationDiagnostic[13] = 0;
   UsbAudioActivationDiagnostic[14] = 0;
   UsbAudioHwVolumeApplied = 0;
+  UsbAudioCapHwVolSet = 0;
+  UsbAudioCapHwVolMax = 0;
+  UsbAudioCapHwVolCur = 0;
+  UsbAudioCapHwVolErr = 0;
   g_uac1_rate_programmed = false;
   g_uac1_rate_fallback = false;
   g_capture_supported = false;
@@ -588,9 +602,14 @@ static void __cdecl RenderCaptureCallback(void*) {
     g_volume_feedback_phase = 0;
   }
 
+  const bool enable_downmix = HubConfigGet()->enable_stereo_downmix != 0;
   for (int sample = 0; sample < 256; ++sample) {
-    float left = g_render_frame.samples[sample] * gain;
-    float right = g_render_frame.samples[256 + sample] * gain;
+    float left = 0.0f;
+    float right = 0.0f;
+    uac::Downmix51SampleToStereo(g_render_frame.samples, sample, enable_downmix,
+                                 &left, &right);
+    left *= gain;
+    right *= gain;
     if (test_playback) {
       // Isolate live monitoring in USB output only; HDMI and game voice stay
       // unchanged. A busy monitor buffer emits silence, never unrelated audio.
@@ -784,32 +803,55 @@ static bool SelectProfile(DWORD received) {
     g_hw_op_index = 0;
     g_hw_active_unit = 0;
     g_hw_active_channel = 0;
+    g_hw_active_control_if = 0;
+    g_hw_active_is_capture = 0;
     UsbAudioActivationDiagnostic[12] = 0;
     UsbAudioActivationDiagnostic[13] = 0;
     UsbAudioActivationDiagnostic[14] = 0;
     UsbAudioHwVolumeApplied = 0;
+    UsbAudioCapHwVolSet = 0;
+    UsbAudioCapHwVolMax = 0;
+    UsbAudioCapHwVolCur = 0;
+    UsbAudioCapHwVolErr = 0;
     uac::PlaybackFeatureUnit hw_fus[uac::kMaxPlaybackFeatureUnits];
     unsigned hw_fu_count = uac::FindPlaybackFeatureUnits(
         g_configuration_descriptor, received, f.control_interface, f.version,
         f.terminal, hw_fus, uac::kMaxPlaybackFeatureUnits);
     if (!g_profile.feature_unit_id && hw_fu_count > 0 && f.version == 1)
       g_profile.feature_unit_id = hw_fus[0].id;
-    auto push_hw_op = [](BYTE kind, BYTE unit_id, BYTE channel) {
+    auto push_hw_op = [](BYTE kind, BYTE unit_id, BYTE channel, BYTE control_if,
+                         BYTE is_capture) {
       if (g_hw_op_count >= sizeof(g_hw_ops) / sizeof(g_hw_ops[0])) return;
       g_hw_ops[g_hw_op_count].kind = kind;
       g_hw_ops[g_hw_op_count].unit_id = unit_id;
       g_hw_ops[g_hw_op_count].channel = channel;
+      g_hw_ops[g_hw_op_count].control_if = control_if;
+      g_hw_ops[g_hw_op_count].is_capture = is_capture;
       ++g_hw_op_count;
     };
-    for (unsigned i = 0; i < hw_fu_count; ++i) {
-      for (BYTE ch = 0; ch < uac::kMaxFeatureChannels; ++ch) {
-        if (hw_fus[i].mute_mask & (1u << ch))
-          push_hw_op(kHwOpUnmute, hw_fus[i].id, ch);
+    auto queue_fu_list = [&](const uac::PlaybackFeatureUnit* units,
+                             unsigned unit_count, BYTE control_if,
+                             BYTE is_capture) {
+      for (unsigned i = 0; i < unit_count; ++i) {
+        for (BYTE ch = 0; ch < uac::kMaxFeatureChannels; ++ch) {
+          if (units[i].mute_mask & (1u << ch))
+            push_hw_op(kHwOpUnmute, units[i].id, ch, control_if, is_capture);
+        }
+        for (BYTE ch = 0; ch < uac::kMaxFeatureChannels; ++ch) {
+          if (units[i].volume_mask & (1u << ch))
+            push_hw_op(kHwOpMaxVolume, units[i].id, ch, control_if, is_capture);
+        }
       }
-      for (BYTE ch = 0; ch < uac::kMaxFeatureChannels; ++ch) {
-        if (hw_fus[i].volume_mask & (1u << ch))
-          push_hw_op(kHwOpMaxVolume, hw_fus[i].id, ch);
-      }
+    };
+    queue_fu_list(hw_fus, hw_fu_count, f.control_interface, 0);
+    if (g_capture_supported) {
+      uac::PlaybackFeatureUnit cap_fus[uac::kMaxCaptureFeatureUnits];
+      unsigned cap_fu_count = uac::FindCaptureFeatureUnits(
+          g_configuration_descriptor, received,
+          g_capture_format.control_interface, g_capture_format.version,
+          g_capture_format.terminal, cap_fus, uac::kMaxCaptureFeatureUnits);
+      queue_fu_list(cap_fus, cap_fu_count, g_capture_format.control_interface,
+                    1);
     }
     UsbAudioDiagnostic[39] = (f.interface_number << 24) | (f.alternate << 16) |
                              (f.sample_bytes << 8) | f.valid_bits;
@@ -1009,21 +1051,29 @@ static LONG __cdecl MicrophoneComplete(DWORD transfer, DWORD* statuses,
     if (transfer == (DWORD)&g_mic_isoch[i]) slot = i;
   if (slot < 0 || !UsbTransportComplete((void*)transfer)) return 0;
 
-  bool batch_ok = statuses && lengths;
+  bool batch_had_audio = false;
+  bool batch_had_error = (!statuses || !lengths);
   const unsigned frame_bytes = g_capture_format.channels * 2;
   for (int packet = 0; packet < kMicPacketCount; ++packet) {
-    const unsigned length = lengths ? lengths[packet] : 0;
-    const bool ok = statuses && lengths && statuses[packet] == 0 &&
-        length <= g_capture_format.data.max_packet_bytes && frame_bytes &&
-        (length % frame_bytes) == 0;
+    if (!statuses || !lengths) break;
+    const unsigned length = lengths[packet];
+    if (statuses[packet] == 0xc005100e) continue;
+    const bool ok = usb_transport::IsochInSucceeded(
+        statuses[packet], length, g_capture_format.data.max_packet_bytes) &&
+        frame_bytes && (length % frame_bytes) == 0;
     if (!ok) {
-      batch_ok = false;
+      batch_had_error = true;
       continue;
     }
+    if (length == 0) continue;
 
+    const unsigned frames = length / frame_bytes;
+    if (frames > sizeof(g_mic_mono[slot]) / sizeof(g_mic_mono[slot][0])) {
+      batch_had_error = true;
+      continue;
+    }
     const BYTE* source = g_mic_packets[slot] +
         packet * g_capture_format.data.max_packet_bytes;
-    const unsigned frames = length / frame_bytes;
     for (unsigned frame = 0; frame < frames; ++frame) {
       const BYTE* sample = source + frame * frame_bytes;
       SHORT left = (SHORT)Read16(sample);
@@ -1038,9 +1088,11 @@ static LONG __cdecl MicrophoneComplete(DWORD transfer, DWORD* statuses,
         g_mic_mono[slot], frames, g_mic_converted[slot],
         sizeof(g_mic_converted[slot]) / sizeof(g_mic_converted[slot][0]));
     PushMicrophoneSamples(g_mic_converted[slot], (unsigned)produced);
+    batch_had_audio = true;
   }
 
-  if (batch_ok) InterlockedExchange(&g_mic_healthy, 1);
+  if (batch_had_audio && !batch_had_error)
+    InterlockedExchange(&g_mic_healthy, 1);
   if (g_mic_active && !g_stopping) {
     InterlockedExchange(&g_mic_busy[slot], 1);
     if (UsbTransportIsochInDomain(g_io_handle, &g_mic_isoch[slot],
@@ -1546,17 +1598,20 @@ static void IssueNextHwControlOrContinue() {
     return;
   }
   const HwControlOp op = g_hw_ops[g_hw_op_index++];
-  const WORD index =
-      ((WORD)op.unit_id << 8) | g_profile.control_interface_number;
+  const WORD index = ((WORD)op.unit_id << 8) | op.control_if;
+  g_hw_active_unit = op.unit_id;
+  g_hw_active_channel = op.channel;
+  g_hw_active_control_if = op.control_if;
+  g_hw_active_is_capture = op.is_capture;
+  const BYTE uac_ver = op.is_capture ? g_capture_format.version
+                                     : g_profile.audio_class_version;
   if (op.kind == kHwOpUnmute) {
     g_control_data[0] = 0;
     QueueControl(0x21, 0x01 /* SET_CUR */, (WORD)(0x0100u | op.channel), index,
                  1, g_control_data, kHwUnmute);
     return;
   }
-  g_hw_active_unit = op.unit_id;
-  g_hw_active_channel = op.channel;
-  if (g_profile.audio_class_version == 1) {
+  if (uac_ver == 1) {
     memset(g_control_data, 0, 4);
     QueueControl(0xa1, 0x83 /* GET_MAX */, (WORD)(0x0200u | op.channel), index,
                  2, g_control_data, kHwVolumeRange);
@@ -1570,14 +1625,17 @@ static void IssueNextHwControlOrContinue() {
 
 static void CompleteHwControl(LONG status, DWORD received) {
   if (status != 0) {
-    UsbAudioActivationDiagnostic[12] = (DWORD)status;
+    if (g_hw_active_is_capture) UsbAudioCapHwVolErr = (DWORD)status;
+    else UsbAudioActivationDiagnostic[12] = (DWORD)status;
     IssueNextHwControlOrContinue();
     return;
   }
   if (g_setup_stage == kHwVolumeRange) {
     WORD raw_max = 0;
     bool have_max = false;
-    if (g_profile.audio_class_version == 1) {
+    const BYTE uac_ver = g_hw_active_is_capture ? g_capture_format.version
+                                       : g_profile.audio_class_version;
+    if (uac_ver == 1) {
       if (received == 2) {
         raw_max = Read16(g_control_data);
         have_max = raw_max != 0x8000u;
@@ -1596,24 +1654,33 @@ static void CompleteHwControl(LONG status, DWORD received) {
       }
     }
     if (!have_max) {
-      UsbAudioActivationDiagnostic[12] = 0xe501u;
+      if (g_hw_active_is_capture) UsbAudioCapHwVolErr = 0xe501u;
+      else UsbAudioActivationDiagnostic[12] = 0xe501u;
       IssueNextHwControlOrContinue();
       return;
     }
-    WORD target_cur = uac::SelectInitialHardwareVolume(raw_max);
-    UsbAudioActivationDiagnostic[14] = raw_max;
-    UsbAudioHwVolumeApplied = target_cur;
+    WORD target_cur = g_hw_active_is_capture
+        ? uac::SelectInitialCaptureHardwareVolume(raw_max)
+        : uac::SelectInitialHardwareVolume(raw_max);
+    if (g_hw_active_is_capture) {
+      UsbAudioCapHwVolMax = raw_max;
+      UsbAudioCapHwVolCur = target_cur;
+    } else {
+      UsbAudioActivationDiagnostic[14] = raw_max;
+      UsbAudioHwVolumeApplied = target_cur;
+    }
     g_control_data[0] = (BYTE)(target_cur & 0xFFu);
     g_control_data[1] = (BYTE)(target_cur >> 8);
     QueueControl(0x21, 0x01 /* SET_CUR */,
                  (WORD)(0x0200u | g_hw_active_channel),
-                 ((WORD)g_hw_active_unit << 8) |
-                     g_profile.control_interface_number,
+                 ((WORD)g_hw_active_unit << 8) | g_hw_active_control_if,
                  2, g_control_data, kHwVolumeSet);
     return;
   }
-  if (g_setup_stage == kHwVolumeSet)
-    ++UsbAudioActivationDiagnostic[13];
+  if (g_setup_stage == kHwVolumeSet) {
+    if (g_hw_active_is_capture) ++UsbAudioCapHwVolSet;
+    else ++UsbAudioActivationDiagnostic[13];
+  }
   IssueNextHwControlOrContinue();
 }
 

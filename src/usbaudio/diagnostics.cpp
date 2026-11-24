@@ -10,6 +10,10 @@
 
 extern "C" volatile DWORD UsbAudioActivationDiagnostic[16];
 extern "C" volatile DWORD UsbAudioHwVolumeApplied;
+extern "C" volatile DWORD UsbAudioCapHwVolSet;
+extern "C" volatile DWORD UsbAudioCapHwVolMax;
+extern "C" volatile DWORD UsbAudioCapHwVolCur;
+extern "C" volatile DWORD UsbAudioCapHwVolErr;
 
 namespace {
 
@@ -156,6 +160,7 @@ static const char* RejectionName(DWORD rejection) {
     case 6: return "unsupported-uac-protocol";
     case 7: return "missing-controller";
     case 8: return "not-full-speed-ohci";
+    case 9: return "ignored-by-config";
     default: return "unknown";
   }
 }
@@ -259,8 +264,9 @@ static void WriteEvent(HANDLE file, const Event& event) {
       break;
     case kEventStreaming:
       DiagPrintf(file,
-          "tick=%lu event=streaming hw_vol_set=%lu hw_vol_max=0x%04lx hw_vol_cur=0x%04lx hw_vol_err=0x%08lx\n",
-          event.tick, v[0], v[1], v[3], v[2]);
+          "tick=%lu event=streaming hw_vol_set=%lu hw_vol_max=0x%04lx hw_vol_cur=0x%04lx hw_vol_err=0x%08lx "
+          "cap_vol_set=%lu cap_vol_max=0x%04lx cap_vol_cur=0x%04lx cap_vol_err=0x%08lx\n",
+          event.tick, v[0], v[1], v[3], v[2], v[4], v[5], v[6], v[7]);
       break;
     case kEventDisconnected:
       DiagPrintf(file, "tick=%lu event=disconnected\n", event.tick);
@@ -406,13 +412,17 @@ void DiagnosticsFailure(DWORD error, DWORD stage, DWORD request,
 }
 
 void DiagnosticsStreaming() {
-  DWORD values[4] = {
+  DWORD values[8] = {
     UsbAudioActivationDiagnostic[13],
     UsbAudioActivationDiagnostic[14],
     UsbAudioActivationDiagnostic[12],
     UsbAudioHwVolumeApplied,
+    UsbAudioCapHwVolSet,
+    UsbAudioCapHwVolMax,
+    UsbAudioCapHwVolCur,
+    UsbAudioCapHwVolErr,
   };
-  Queue(kEventStreaming, values, 4, 0, 0);
+  Queue(kEventStreaming, values, 8, 0, 0);
 }
 void DiagnosticsDisconnected() { Queue(kEventDisconnected, 0, 0, 0, 0); }
 
