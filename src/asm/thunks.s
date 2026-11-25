@@ -73,6 +73,7 @@ NV64_THUNK ua_thunk_control_urb_complete,   ua_control_urb_complete
 NV64_THUNK ua_thunk_isoch_urb_complete,     ua_isoch_urb_complete
 NV64_THUNK ua_thunk_feedback_urb_complete,  ua_feedback_urb_complete
 NV64_THUNK ua_thunk_mic_urb_complete,       ua_mic_urb_complete
+NV64_THUNK ua_thunk_hid_urb_complete,       ua_hid_urb_complete
 NV64_THUNK ua_thunk_usb_execute,            ua_usb_execute
 NV64_THUNK ua_thunk_usb_run_domain,         ua_usb_run_domain
 NV64_THUNK ua_thunk_usb_run_unattached,     ua_usb_run_unattached

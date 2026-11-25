@@ -49,30 +49,30 @@ static usb_transport::CleanupLifecycle g_cleanup;
 static UsbRemoveCompleteRoutine g_remove_complete = 0;
 static UsbRearmCompleteRoutine g_rearm_complete = 0;
 static DWORD g_default_endpoint = 0;
-static DWORD g_data_endpoints[3] = {0, 0, 0};
+static DWORD g_data_endpoints[4] = {0, 0, 0, 0};
 static unsigned g_data_endpoint_count = 0;
 static CloseRequest* g_close_requests = 0;
-static bool g_close_default[4] = {false, false, false, false};
+static bool g_close_default[5] = {false, false, false, false, false};
 
 static bool EnsureCloseRequests() {
   if (g_close_requests) return true;
 #ifdef HUB_HOST_BUILD
-  static CloseRequest g_host_close_requests[4];
+  static CloseRequest g_host_close_requests[5];
   g_close_requests = g_host_close_requests;
 #else
-  PVOID raw = ExAllocatePool((DWORD)(sizeof(CloseRequest) * 4u + 128u));
+  PVOID raw = ExAllocatePool((DWORD)(sizeof(CloseRequest) * 5u + 128u));
   if (!raw) return false;
   uintptr_t aligned = ((uintptr_t)raw + 127u) & ~(uintptr_t)127u;
   g_close_requests = (CloseRequest*)aligned;
 #endif
-  memset(g_close_requests, 0, sizeof(CloseRequest) * 4u);
+  memset(g_close_requests, 0, sizeof(CloseRequest) * 5u);
   return true;
 }
 
 DWORD Context() { return (GetCurrentProcessorNumber() << 16) | CurrentIrql(); }
 bool InDomain() { return Context() == ((g_processor << 16) | 2); }
 
-enum Operation { kOpenDefault, kOpen, kControl, kIsoch };
+enum Operation { kOpenDefault, kOpen, kOpenInterrupt, kControl, kIsoch, kAsync };
 struct DomainRequest { UsbDomainRoutine routine; void* context; LONG result; };
 struct Request {
   Operation operation;
@@ -117,17 +117,30 @@ static VOID ExecuteImpl(void*, void* context, void*, void*) {
         bool duplicate = false;
         for (unsigned i = 0; i < g_data_endpoint_count; ++i)
           if (g_data_endpoints[i] == endpoint) duplicate = true;
-        if (!duplicate && endpoint && g_data_endpoint_count < 3)
+        if (!duplicate && endpoint && g_data_endpoint_count < 4)
           g_data_endpoints[g_data_endpoint_count++] = endpoint;
       }
       break;
-    case kControl: case kIsoch:
+    case kOpenInterrupt:
+      r->result = ((OpenFn)g_api->usbd_open_endpoint)(r->handle, 3, r->address,
+          r->max_packet, r->interval, (DWORD*)r->transfer);
+      if (r->result >= 0) {
+        DWORD endpoint = *(DWORD*)r->transfer;
+        bool duplicate = false;
+        for (unsigned i = 0; i < g_data_endpoint_count; ++i)
+          if (g_data_endpoints[i] == endpoint) duplicate = true;
+        if (!duplicate && endpoint && g_data_endpoint_count < 4)
+          g_data_endpoints[g_data_endpoint_count++] = endpoint;
+      }
+      break;
+    case kControl: case kIsoch: case kAsync:
       // Publish ownership before calling the host (completion can be immediate).
       if (!g_ownership.Submit(r->transfer, r->generation)) { r->result = -2; return; }
       r->result = 0;  // Accepted by adapter, not a USB completion status.
-      if (r->operation == kControl)
+      if (r->operation == kIsoch)
+        ((IsochFn)g_api->usbd_queue_isoch_transfer)(r->handle, r->transfer, r->lengths);
+      else
         ((ControlFn)g_api->usbd_queue_async_transfer)(r->handle, r->transfer);
-      else ((IsochFn)g_api->usbd_queue_isoch_transfer)(r->handle, r->transfer, r->lengths);
       break;
   }
 }
@@ -198,7 +211,7 @@ LONG __cdecl CloseComplete(DWORD request, LONG status) {
     UsbAudioCleanupDiagnostic[15] = 0xe301;
     return 0;
   }
-  for (unsigned i = 0; i < 4; ++i) {
+  for (unsigned i = 0; i < 5; ++i) {
     if (request != (DWORD)&g_close_requests[i]) continue;
     if (!g_cleanup.Complete(i)) {
       UsbAudioCleanupDiagnostic[15] = 0xe302;
@@ -334,6 +347,10 @@ LONG UsbTransportOpenDefault(void* h, DWORD* ep) {
 LONG UsbTransportOpen(void* h, int address, int max_packet, int interval, DWORD* ep) {
   return Dispatch(kOpen, h, ep, 0, address, max_packet, interval);
 }
+LONG UsbTransportOpenInterrupt(void* h, int address, int max_packet,
+                               int interval, DWORD* ep) {
+  return Dispatch(kOpenInterrupt, h, ep, 0, address, max_packet, interval);
+}
 LONG UsbTransportControl(void* h, void* trb) {
   return Dispatch(kControl, h, trb, 0, 0, 0, 0);
 }
@@ -356,6 +373,15 @@ LONG UsbTransportRunUnattached(UsbDomainRoutine routine, void* context) {
   LONG status = g_dispatch((DpcRoutine)ua_thunk_usb_run_unattached, &r,
                            g_processor, 0, 0);
   return status < 0 ? status : r.result;
+}
+
+LONG UsbTransportAsyncInDomain(void* h, void* trb) {
+  if (!InDomain() || !h || !trb) return -3;
+  Request r;
+  r.operation = kAsync; r.handle = h; r.transfer = trb;
+  r.lengths = 0; r.generation = g_ownership.generation(); r.result = -4;
+  ExecuteImpl(0, &r, 0, 0);
+  return r.result;
 }
 
 LONG UsbTransportIsochInDomain(void* h, void* trb, WORD* lengths) {

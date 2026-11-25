@@ -16,6 +16,8 @@
 #include "uac_descriptors.h"
 #include "uac_setup_policy.h"
 #include "boot_recovery_policy.h"
+#include "cleanup_lifecycle.h"
+#include "transfer_ownership.h"
 #include "unified_hooks.h"
 #include "xtl.h"
 #include "xui.h"
@@ -643,35 +645,43 @@ int main(void) {
 
   // 17. Boot port & external USB hub recovery policy
   {
-    // Mass storage (0x08) and hubs (0x09) are never direct-reset.
-    assert(!usb_boot::ShouldResetBootPort(0x01u, 0x00u, 0, false, false, true, 0x08, 0x06));
-    assert(!usb_boot::ShouldResetBootPort(0x01u, 0x00u, 0, false, false, true, 0x09, 0x00));
+    // Mass storage (0x08) and hubs (0x09) are never direct-reset (by interface OR device class).
+    assert(!usb_boot::ShouldResetBootPort(0x01u, 0x00u, 0, false, false, false, 0x08, true, 0x08, 0x06));
+    assert(!usb_boot::ShouldResetBootPort(0x01u, 0x00u, 0, false, false, false, 0x09, false, 0x00, 0x00));
+    assert(!usb_boot::ShouldResetBootPort(0x01u, 0x00u, 0, false, false, false, 0x00, true, 0x09, 0x00));
+
+    // Active playback device (HyperX) is never direct-reset.
+    assert(!usb_boot::ShouldResetBootPort(0x02u, 0x00u, 1, true, true, false, 0x00, false, 0x00, 0x00));
 
     // Official wired Xbox 360 pad already claimed by Wgc must not be reset.
-    assert(!usb_boot::ShouldResetBootPort(0x01u, 0x00u, 0, false, true, true, 0xFF, 0x5D));
-    assert(!usb_boot::ShouldResetBootPort(0x01u, 0x00u, 0, true, true, true, 0xFF, 0x5D));
+    assert(!usb_boot::ShouldResetBootPort(0x01u, 0x00u, 0, false, false, true, 0x00, true, 0xFF, 0x5D));
+    assert(!usb_boot::ShouldResetBootPort(0x01u, 0x00u, 0, true, false, true, 0x00, true, 0xFF, 0x5D));
 
     // G7 Pro (unauthenticated FF/5D, driver == NULL) alone at boot: must reset,
     // even if a title switch cleared saved_unrec_mask.
-    assert(usb_boot::ShouldResetBootPort(0x04u, 0x00u, 2, false, false, true, 0xFF, 0x5D));
-    assert(usb_boot::ShouldResetBootPort(0x00u, 0x00u, 2, false, false, true, 0xFF, 0x5D));
+    assert(usb_boot::ShouldResetBootPort(0x04u, 0x00u, 2, false, false, false, 0x00, true, 0xFF, 0x5D));
+    assert(usb_boot::ShouldResetBootPort(0x00u, 0x00u, 2, false, false, false, 0x00, true, 0xFF, 0x5D));
 
     // Warm reboot with HyperX DAC already claimed Playback (has_active_playback == true)
-    // and G7 Pro parked on port 2: HyperX audio port stays untouched, G7 Pro FF/5D resets.
-    assert(!usb_boot::ShouldResetBootPort(0x06u, 0x00u, 1, true, false, true, 0x01, 0x01));
-    assert(usb_boot::ShouldResetBootPort(0x06u, 0x00u, 2, true, false, true, 0xFF, 0x5D));
+    // and G7 Pro parked on port 2 (or its unrecognized composite parent with has_if_desc == false):
+    // HyperX audio port stays untouched, G7 Pro FF/5D resets.
+    assert(!usb_boot::ShouldResetBootPort(0x06u, 0x00u, 1, true, true, false, 0x00, true, 0x01, 0x01));
+    assert(usb_boot::ShouldResetBootPort(0x06u, 0x00u, 2, true, false, false, 0x00, true, 0xFF, 0x5D));
+    assert(usb_boot::ShouldResetBootPort(0x04u, 0x00u, 2, true, false, false, 0x00, false, 0x00, 0x00));
 
     // Once reset_done_mask records port 2, it is never reset a second time.
-    assert(!usb_boot::ShouldResetBootPort(0x06u, 0x04u, 2, true, false, true, 0xFF, 0x5D));
-    assert(!usb_boot::ShouldResetBootPort(0x06u, 0x04u, 2, false, false, true, 0xFF, 0x5D));
+    assert(!usb_boot::ShouldResetBootPort(0x06u, 0x04u, 2, true, false, false, 0x00, true, 0xFF, 0x5D));
+    assert(!usb_boot::ShouldResetBootPort(0x06u, 0x04u, 2, false, false, false, 0x00, true, 0xFF, 0x5D));
 
-    // External USB Hub (e.g. G7 Pro Charging Dock 0x09) containing unclaimed FF/5D:
-    // reset cleanly when no unsafe child (0x08/0x09/unknown) and no active audio share it.
+    // External USB Hub (e.g. G7 Pro Charging Dock class=0x09) containing unclaimed FF/5D OR
+    // an unrecognized child when child interface descriptor is unavailable: reset cleanly unless
+    // mass-storage (unsafe) or active audio shares the same hub.
     assert(usb_boot::ShouldResetBootHubPort(0x00u, 1, false, false, false, true, false));
     assert(usb_boot::ShouldResetBootHubPort(0x00u, 1, true, false, false, true, false));
-    assert(!usb_boot::ShouldResetBootHubPort(0x00u, 1, true, true, false, true, false));
-    assert(!usb_boot::ShouldResetBootHubPort(0x00u, 1, true, false, true, true, false));
-    assert(!usb_boot::ShouldResetBootHubPort(0x02u, 1, false, false, false, true, false));
+    assert(usb_boot::ShouldResetBootHubPort(0x00u, 1, true, false, false, false, true));
+    assert(!usb_boot::ShouldResetBootHubPort(0x00u, 1, true, true, false, true, true));
+    assert(!usb_boot::ShouldResetBootHubPort(0x00u, 1, true, false, true, true, true));
+    assert(!usb_boot::ShouldResetBootHubPort(0x02u, 1, false, false, false, true, true));
     assert(!usb_boot::ShouldResetBootHubPort(0x00u, 1, false, false, false, false, false));
 
     // Pre-programming capture rate applies only to multi-rate UAC1 capture endpoints.
@@ -684,7 +694,7 @@ int main(void) {
   // 18. Windows-matched sibling HID headset init & fixed-gain FU write skip
   {
     // Real HyperX Cloud II (03f0:0b92) 249-byte configuration descriptor from Wire/USBPcap:
-    // Interfaces: 0 (AC), 1 (AS In), 2 (AS Out), 3 (HID 03/00/00, wDescriptorLength=0x00B4=180)
+    // Interfaces: 0 (AC), 1 (AS In), 2 (AS Out), 3 (HID 03/00/00, wDescriptorLength=0x00B4=180, EP 0x84 Interrupt IN 37B @ 1ms)
     const uint8_t hyperx_249[] = {
       0x09,0x02,0xf9,0x00,0x04,0x01,0x00,0xa0,0x32,0x09,0x04,0x00,0x00,0x00,0x01,0x01,
       0x00,0x00,0x0a,0x24,0x01,0x00,0x01,0x48,0x00,0x02,0x01,0x02,0x0c,0x24,0x02,0x01,
@@ -712,6 +722,9 @@ int main(void) {
     assert(hx_hid_count == 1);
     assert(hx_hids[0].interface_number == 3);
     assert(hx_hids[0].report_descriptor_length == 180);
+    assert(hx_hids[0].interrupt_in_address == 0x84);
+    assert(hx_hids[0].interrupt_in_max_packet == 0x0025);
+    assert(hx_hids[0].interrupt_in_interval == 1);
     assert(uac::HidReportRequestLength(180) == 244);  // 0x00F4 matches Windows
 
     // Real GameSir G7 Pro (3537:105f) 264-byte config has XInput FF/5D + HID interface 1
@@ -747,6 +760,28 @@ int main(void) {
     assert(uac::ShouldWriteInitialFeatureVolume(true, 0xBA00u, 0x0500u, true, 0xEC00u, 0x0000u));
     assert(uac::ShouldWriteInitialFeatureVolume(true, 0x0000u, 0x0064u, true, 0x0032u, 0x0064u));
     assert(!uac::ShouldWriteInitialFeatureVolume(true, 0x0000u, 0x0064u, true, 0x0064u, 0x0064u));
+  }
+
+  // 19. Multi-endpoint CleanupLifecycle (up to 5 endpoints) & Ownership (12 keys)
+  {
+    usb_transport::CleanupLifecycle cl;
+    assert(!cl.Begin(6));
+    assert(cl.Begin(5));
+    assert(cl.pending() == 5);
+    assert(!cl.Ready(0));
+    for (unsigned i = 0; i < 5; ++i) assert(cl.Complete(i));
+    assert(!cl.Complete(5));
+    assert(cl.pending() == 0);
+    assert(cl.Finalize(0));
+    assert(cl.Rearm());
+
+    usb_transport::Ownership own;
+    int keys[13];
+    for (int i = 0; i < 12; ++i) assert(own.Submit(&keys[i], own.generation()));
+    assert(!own.Submit(&keys[12], own.generation()));
+    assert(own.pending() == 12);
+    for (int i = 0; i < 12; ++i) assert(own.Complete(&keys[i]));
+    assert(own.pending() == 0);
   }
 
   printf("ALL_HOST_TESTS_PASSED\n");

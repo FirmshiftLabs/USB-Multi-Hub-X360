@@ -10,7 +10,7 @@ class CleanupLifecycle {
                        finalized_(false) {}
 
   bool Begin(unsigned request_count) {
-    if (begun_ || request_count > 3) return false;
+    if (begun_ || request_count > 5) return false;
     expected_ = request_count ? ((1u << request_count) - 1) : 0;
     completed_ = 0;
     begun_ = true;
@@ -19,7 +19,7 @@ class CleanupLifecycle {
   }
 
   bool Complete(unsigned index) {
-    if (index >= 3) return false;
+    if (index >= 5) return false;
     const unsigned bit = 1u << index;
     if (!begun_ || !(expected_ & bit) || (completed_ & bit))
       return false;

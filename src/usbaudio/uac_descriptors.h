@@ -68,6 +68,9 @@ struct PlaybackFeatureUnit {
 struct HidInterfaceInfo {
   Byte interface_number;
   unsigned short report_descriptor_length;
+  Byte interrupt_in_address;
+  unsigned short interrupt_in_max_packet;
+  Byte interrupt_in_interval;
 };
 
 // Look up UAC2 clock entities in a specific AudioControl interface. Selectors

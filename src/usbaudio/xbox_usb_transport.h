@@ -16,6 +16,8 @@ BOOL UsbTransportRearm();
 LONG UsbTransportOpenDefault(void* handle, DWORD* endpoint);
 LONG UsbTransportOpen(void* handle, int address, int max_packet, int interval,
                       DWORD* endpoint);
+LONG UsbTransportOpenInterrupt(void* handle, int address, int max_packet,
+                               int interval, DWORD* endpoint);
 LONG UsbTransportControl(void* handle, void* transfer);
 LONG UsbTransportIsoch(void* handle, void* transfer, WORD* lengths);
 // Passive caller: run a bounded, nonblocking operation in the USB domain.
@@ -25,6 +27,7 @@ LONG UsbTransportRun(UsbDomainRoutine routine, void* context);
 // before a device is attached (e.g. boot port rescan).
 LONG UsbTransportRunUnattached(UsbDomainRoutine routine, void* context);
 // USB-domain only: no blocking dispatch. Same ownership and stop checks.
+LONG UsbTransportAsyncInDomain(void* handle, void* transfer);
 LONG UsbTransportIsochInDomain(void* handle, void* transfer, WORD* lengths);
 // Called by completion callbacks before publishing their copied results.
 BOOL UsbTransportComplete(void* transfer);

@@ -49,7 +49,8 @@ void DiagnosticsStreaming();
 void DiagnosticsMicDiag(DWORD cb_count, DWORD ok_pkts, DWORD zero_pkts,
                         DWORD miss_pkts, DWORD err_pkts, DWORD last_status,
                         DWORD last_len, DWORD raw_peak_l, DWORD raw_peak_r,
-                        DWORD decim_peak, DWORD downmix_mode);
+                        DWORD decim_peak, DWORD downmix_mode,
+                        DWORD relatch_flags, DWORD hid_rx, DWORD hid_last);
 void DiagnosticsDisconnected();
 void DiagnosticsBootScan(DWORD pass, DWORD tier, DWORD unrec_entries,
                          DWORD detail, DWORD attached);

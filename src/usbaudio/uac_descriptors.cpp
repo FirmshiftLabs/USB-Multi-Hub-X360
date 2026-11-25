@@ -522,6 +522,9 @@ unsigned FindSiblingHidInterfaces(const Byte* b, size_t available,
         if (match == count && out_hids && count < capacity) {
           out_hids[count].interface_number = if_num;
           out_hids[count].report_descriptor_length = 0;
+          out_hids[count].interrupt_in_address = 0;
+          out_hids[count].interrupt_in_max_packet = 0;
+          out_hids[count].interrupt_in_interval = 0;
           current_hid_index = count;
           ++count;
         } else if (match < count) {
@@ -539,6 +542,19 @@ unsigned FindSiblingHidInterfaces(const Byte* b, size_t available,
               (unsigned short)Read16(p + 6u + k * 3u + 1u);
           break;
         }
+      }
+    } else if (in_hid && p[1] == 0x05u && p[0] >= 7 && out_hids &&
+               current_hid_index < count &&
+               out_hids[current_hid_index].interrupt_in_address == 0 &&
+               (p[2] & 0x80u) != 0u && (p[3] & 0x03u) == 0x03u &&
+               (p[2] & 0x0Fu) != 0u && (p[2] & 0x70u) == 0u) {
+      const unsigned raw_max = Read16(p + 4) & 0x7FFu;
+      if (raw_max >= 1u && raw_max <= 64u) {
+        out_hids[current_hid_index].interrupt_in_address = p[2];
+        out_hids[current_hid_index].interrupt_in_max_packet =
+            (unsigned short)raw_max;
+        out_hids[current_hid_index].interrupt_in_interval =
+            p[6] >= 1u ? p[6] : 1u;
       }
     }
   }
