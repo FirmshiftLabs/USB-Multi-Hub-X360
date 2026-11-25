@@ -38,6 +38,12 @@ inline bool AllowRateBeforeInterfaceFallback(unsigned audio_class_version,
   return audio_class_version == 1 && !fixed_48000 && !already_attempted;
 }
 
+inline bool ShouldPreProgramCaptureRate(unsigned audio_class_version,
+                                        bool endpoint_rate_control,
+                                        bool fixed_48000) {
+  return audio_class_version == 1 && endpoint_rate_control && !fixed_48000;
+}
+
 }  // namespace uac
 
 #endif  // USB_AUDIO360_UAC_SETUP_POLICY_H_

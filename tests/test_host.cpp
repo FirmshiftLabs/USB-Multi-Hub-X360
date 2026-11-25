@@ -15,6 +15,7 @@
 #include "uac_clock.h"
 #include "uac_descriptors.h"
 #include "uac_setup_policy.h"
+#include "boot_recovery_policy.h"
 #include "unified_hooks.h"
 #include "xtl.h"
 #include "xui.h"
@@ -638,6 +639,35 @@ int main(void) {
     assert(uac::AllowRateBeforeInterfaceFallback(1, false, false));
     assert(!uac::AllowRateBeforeInterfaceFallback(1, false, true));
     assert(!uac::AllowRateBeforeInterfaceFallback(1, true, false));
+  }
+
+  // 17. Boot port recovery policy & UAC1 capture pre-activation rate check
+  {
+    // Mass storage (0x08) and hubs (0x09) are never reset.
+    assert(!usb_boot::ShouldResetBootPort(0x01u, 0x00u, 0, false, false, true, 0x08, 0x06));
+    assert(!usb_boot::ShouldResetBootPort(0x01u, 0x00u, 0, false, false, true, 0x09, 0x00));
+
+    // Official wired Xbox 360 pad already claimed by Wgc must not be reset.
+    assert(!usb_boot::ShouldResetBootPort(0x01u, 0x00u, 0, false, true, true, 0xFF, 0x5D));
+    assert(!usb_boot::ShouldResetBootPort(0x01u, 0x00u, 0, true, true, true, 0xFF, 0x5D));
+
+    // G7 Pro (unauthenticated FF/5D, driver == NULL) alone at boot: must reset.
+    assert(usb_boot::ShouldResetBootPort(0x04u, 0x00u, 2, false, false, true, 0xFF, 0x5D));
+
+    // Warm reboot with HyperX DAC already claimed Playback (has_active_playback == true)
+    // and G7 Pro parked on port 2: HyperX audio port stays untouched, G7 Pro FF/5D resets.
+    assert(!usb_boot::ShouldResetBootPort(0x06u, 0x00u, 1, true, false, true, 0x01, 0x01));
+    assert(usb_boot::ShouldResetBootPort(0x06u, 0x00u, 2, true, false, true, 0xFF, 0x5D));
+
+    // Once reset_done_mask records port 2, it is never reset a second time.
+    assert(!usb_boot::ShouldResetBootPort(0x06u, 0x04u, 2, true, false, true, 0xFF, 0x5D));
+    assert(!usb_boot::ShouldResetBootPort(0x06u, 0x04u, 2, false, false, true, 0xFF, 0x5D));
+
+    // Pre-programming capture rate applies only to multi-rate UAC1 capture endpoints.
+    assert(uac::ShouldPreProgramCaptureRate(1, true, false));
+    assert(!uac::ShouldPreProgramCaptureRate(1, true, true));
+    assert(!uac::ShouldPreProgramCaptureRate(1, false, false));
+    assert(!uac::ShouldPreProgramCaptureRate(2, true, false));
   }
 
   printf("ALL_HOST_TESTS_PASSED\n");

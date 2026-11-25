@@ -17,6 +17,7 @@ extern "C" volatile DWORD UsbAudioCapHwVolCur;
 extern "C" volatile DWORD UsbAudioCapHwVolErr;
 extern "C" volatile DWORD UsbAudioCapSetupInfo;
 extern "C" volatile DWORD UsbAudioCapOpenStatus;
+extern "C" volatile DWORD UsbAudioCapRateRead;
 
 namespace {
 
@@ -215,7 +216,8 @@ static const char* StageName(DWORD stage) {
     "uac1-fallback-rate", "capture-active", "capture-rate",
     "verify-capture", "name-language", "name-product", "name-manufacturer",
     "hw-unmute", "hw-volume-range", "hw-volume-set",
-    "capture-inactive", "capture-fallback-inactive", "capture-fallback-rate"
+    "capture-inactive", "capture-fallback-inactive", "capture-fallback-rate",
+    "capture-pre-rate", "verify-capture-rate"
   };
   return stage < sizeof(names) / sizeof(names[0]) ? names[stage] : "unknown";
 }
@@ -302,9 +304,9 @@ static void WriteEvent(TextBuffer& out, const Event& event) {
       out.Append(
           "tick=%lu event=streaming hw_vol_set=%lu hw_vol_max=0x%04lx hw_vol_cur=0x%04lx hw_vol_err=0x%08lx "
           "cap_vol_set=%lu cap_vol_max=0x%04lx cap_vol_cur=0x%04lx cap_vol_err=0x%08lx "
-          "uac1_fb=%lu cap_sup=%lu cap_fb=%lu cap_setup_err=0x%08lx cap_open_st=0x%08lx\n",
+          "uac1_fb=%lu cap_sup=%lu cap_fb=%lu cap_setup_err=0x%08lx cap_open_st=0x%08lx cap_rate=%lu\n",
           event.tick, v[0], v[1], v[3], v[2], v[4], v[5], v[6], v[7],
-          v[8], v[9], v[10], v[11], v[12]);
+          v[8], v[9], v[10], v[11], v[12], v[13]);
       break;
     case kEventMicDiag:
       out.Append(
@@ -469,7 +471,7 @@ void DiagnosticsFailure(DWORD error, DWORD stage, DWORD request,
 }
 
 void DiagnosticsStreaming() {
-  DWORD values[13] = {
+  DWORD values[14] = {
     UsbAudioActivationDiagnostic[13],
     UsbAudioActivationDiagnostic[14],
     UsbAudioActivationDiagnostic[12],
@@ -480,11 +482,12 @@ void DiagnosticsStreaming() {
     UsbAudioCapHwVolErr,
     UsbAudioActivationDiagnostic[10],
     UsbAudioCapSetupInfo & 1u,
-    (UsbAudioCapSetupInfo >> 1) & 1u,
+    (UsbAudioCapSetupInfo >> 1) & 3u,
     UsbAudioActivationDiagnostic[15],
     UsbAudioCapOpenStatus,
+    UsbAudioCapRateRead,
   };
-  Queue(kEventStreaming, values, 13, 0, 0);
+  Queue(kEventStreaming, values, 14, 0, 0);
 }
 
 void DiagnosticsMicDiag(DWORD cb_count, DWORD ok_pkts, DWORD zero_pkts,

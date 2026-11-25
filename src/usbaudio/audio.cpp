@@ -57,6 +57,7 @@ extern "C" volatile DWORD UsbAudioCapHwVolCur = 0;
 extern "C" volatile DWORD UsbAudioCapHwVolErr = 0;
 extern "C" volatile DWORD UsbAudioCapSetupInfo = 0;
 extern "C" volatile DWORD UsbAudioCapOpenStatus = 0;
+extern "C" volatile DWORD UsbAudioCapRateRead = 0;
 extern "C" volatile DWORD UsbAudioCleanupDiagnostic[16] = {0};
 // First 32 setup requests, eight words each; never wraps or owns USB storage.
 extern "C" volatile DWORD UsbAudioSetupTrace[256] = {0};
@@ -244,6 +245,7 @@ static volatile LONG g_control_done = 0;
 static LONG g_control_status = 0;
 static DWORD g_control_issued = 0;
 static DWORD g_control_deadline = 1000;
+static volatile LONG g_control_completed_at = 0;
 enum SetupStage { kHeader, kDescriptor, kConfiguration, kInactive,
                   kClock, kUac1Rate, kUnmute, kActive, kFinished, kOpening,
                   kReadMute, kReadVolume, kVerifyInterface, kVerifyClock,
@@ -251,7 +253,8 @@ enum SetupStage { kHeader, kDescriptor, kConfiguration, kInactive,
                   kUac1FallbackRate, kCaptureActive, kCaptureRate,
                   kVerifyCapture, kNameLanguage, kNameProduct, kNameManufacturer,
                   kHwUnmute, kHwVolumeRange, kHwVolumeSet,
-                  kCaptureInactive, kCaptureFallbackInactive, kCaptureFallbackRate };
+                  kCaptureInactive, kCaptureFallbackInactive, kCaptureFallbackRate,
+                  kCapturePreRate, kVerifyCaptureRate };
 enum HwControlKind { kHwOpUnmute = 1, kHwOpMaxVolume = 2 };
 struct HwControlOp { BYTE kind, unit_id, channel, control_if, is_capture; };
 static HwControlOp g_hw_ops[32];
@@ -354,6 +357,8 @@ typedef char HubCheckDmaMicPacketsPage2[
 #endif
 
 static UsbAudioDmaStorage* g_dma = 0;
+static void FlushDmaRange(const void* ptr, DWORD bytes);
+static void InvalidateDmaRange(const void* ptr, DWORD bytes);
 
 static bool EnsureDmaStorage() {
   if (g_dma) return true;
@@ -370,6 +375,8 @@ static bool EnsureDmaStorage() {
   g_dma->sample_rate[0] = 0x80;
   g_dma->sample_rate[1] = 0xBB;
   g_dma->sample_rate[2] = 0x00;
+  FlushDmaRange(g_dma->sample_rate, 3);
+  FlushDmaRange(&g_dma->unmuted_pad[0], 1);
   return true;
 }
 
@@ -508,7 +515,9 @@ static void ResetDeviceState() {
   g_sample_rate[0] = 0x80;
   g_sample_rate[1] = 0xbb;
   g_sample_rate[2] = 0;
+  FlushDmaRange(g_sample_rate, 3);
   g_unmuted = 0;
+  FlushDmaRange(&g_unmuted, 1);
   g_read_feature_id = 0;
   g_read_feature_controls = 0;
   g_hw_op_count = 0;
@@ -528,6 +537,7 @@ static void ResetDeviceState() {
   UsbAudioCapHwVolErr = 0;
   UsbAudioCapSetupInfo = 0;
   UsbAudioCapOpenStatus = 0;
+  UsbAudioCapRateRead = 0;
   g_uac1_rate_programmed = false;
   g_uac1_rate_fallback = false;
   g_capture_rate_programmed = false;
@@ -579,6 +589,7 @@ static void ResetDeviceState() {
   InterlockedExchange(&g_voice_last_submit, 0);
   InterlockedExchange(&g_control_pending, 0);
   InterlockedExchange(&g_control_done, 0);
+  InterlockedExchange(&g_control_completed_at, 0);
   InterlockedExchange(&g_streaming, 0);
   InterlockedExchange(&g_stopping, 0);
   InterlockedExchange(&g_bridge_started, 0);
@@ -758,6 +769,12 @@ static LONG __cdecl ControlComplete(DWORD transfer, LONG status) {
   UsbAudioControlDiagnostic[9] = g_control.actual_length;
   ++UsbAudioControlDiagnostic[10];
   UsbAudioControlDiagnostic[15] = g_stopping ? 1 : 0;
+  if ((g_control.packet.request_type & 0x80) && g_control.trb.buffer &&
+      g_control.actual_length) {
+    DWORD inv = g_control.actual_length;
+    if (inv > g_control.trb.length) inv = g_control.trb.length;
+    InvalidateDmaRange(g_control.trb.buffer, inv);
+  }
   DWORD sequence = UsbAudioControlDiagnostic[0];
   if (sequence && sequence <= 32) {
     volatile DWORD* row = UsbAudioSetupTrace + (sequence - 1) * 8;
@@ -773,6 +790,7 @@ static LONG __cdecl ControlComplete(DWORD transfer, LONG status) {
     }
   }
   g_control_status = status;
+  InterlockedExchange(&g_control_completed_at, (LONG)completed);
   InterlockedExchange(&g_control_done, 1);
   return 0;
 }
@@ -792,6 +810,11 @@ static void QueueControl(BYTE type, BYTE request, WORD value, WORD index,
   g_control.trb.flags = 1;  // Accept short IN; validate actual length ourselves.
   g_control.trb.callback = (DWORD)ua_thunk_control_urb_complete;
   g_control.trb.saved_endpoint = g_control.trb.endpoint;
+  FlushDmaRange(&g_control.packet, sizeof(g_control.packet));
+  if (buffer && length) {
+    if (type & 0x80) InvalidateDmaRange(buffer, length);
+    else FlushDmaRange(buffer, length);
+  }
   g_control_issued = GetTickCount();
   g_control_deadline = usb_transport::ControlDeadline(type);
   ++UsbAudioControlDiagnostic[0];
@@ -1265,13 +1288,9 @@ static void StartIsoch() {
     g_isoch[slot].packet_count = kIsochPacketCount;
     g_isoch[slot].callback = (DWORD)ua_thunk_isoch_urb_complete;
   }
-  if (g_capture_supported && g_mic_isoch[0].endpoint) {
-    if (UsbTransportRun(PrimeMicrophoneStream, 0) < 0) {
-      g_capture_supported = false;
-    }
-  }
   UsbAudioCapSetupInfo =
-      (UsbAudioCapSetupInfo & ~1u) | (g_capture_supported ? 1u : 0u);
+      (UsbAudioCapSetupInfo & ~1u) |
+      ((g_capture_supported && g_mic_isoch[0].endpoint) ? 1u : 0u);
   g_setup_stage = kFinished;
   UsbAudioDiagnostic[32] = kFinished;
   UsbAudioDiagnostic[53] = 1;
@@ -1401,6 +1420,9 @@ static void PrimeContinuousStream(void*) {
   for (int slot = 0; slot < 2; ++slot) {
     if (!SubmitContinuousSlot(0, slot)) return;
     if (g_format.feedback.address && !SubmitContinuousSlot(1, slot)) return;
+  }
+  if (g_capture_supported && g_mic_isoch[0].endpoint) {
+    PrimeMicrophoneStream(0);
   }
 #endif
 }
@@ -1698,6 +1720,28 @@ static void ActivateCaptureInterface() {
                g_capture_format.interface_number, 0, 0, kCaptureActive);
 }
 
+static void StartCapturePreRateOrActive() {
+  if (uac::ShouldPreProgramCaptureRate(
+          g_capture_format.version, g_capture_format.endpoint_rate_control,
+          g_capture_format.fixed_48000)) {
+    QueueControl(0x22, 1, 0x0100, g_capture_format.data.address, 3,
+                 g_sample_rate, kCapturePreRate);
+  } else {
+    ActivateCaptureInterface();
+  }
+}
+
+static void VerifyCaptureRateOrInterface() {
+  if (g_capture_format.version == 1 && g_capture_format.endpoint_rate_control) {
+    memset(g_control_data, 0, 4);
+    QueueControl(0xa2, 0x81, 0x0100, g_capture_format.data.address, 3,
+                 g_control_data, kVerifyCaptureRate);
+  } else {
+    QueueControl(0x81, 10, 0, g_capture_format.interface_number, 1,
+                 g_control_data, kVerifyCapture);
+  }
+}
+
 static void IssueNextHwControlOrContinue();
 
 static void StartCaptureHwControlsOrFinish() {
@@ -1874,6 +1918,16 @@ static void CompleteName(LONG status, DWORD received) {
 static void SetupTick() {
   if (g_stopping) { g_clock.Cancel(); return; }
   if (g_control_pending && g_control_done) {
+    const DWORD settle_ms =
+        (g_setup_stage == kConfiguration || g_setup_stage == kInactive ||
+         g_setup_stage == kActive || g_setup_stage == kUac1FallbackInactive ||
+         g_setup_stage == kCaptureInactive || g_setup_stage == kCaptureActive ||
+         g_setup_stage == kCaptureFallbackInactive)
+            ? 5u
+            : 2u;
+    const DWORD completed_at =
+        (DWORD)InterlockedCompareExchange(&g_control_completed_at, 0, 0);
+    if ((LONG)(GetTickCount() - completed_at) < (LONG)settle_ms) return;
     const LONG status = g_control_status;
     const DWORD received = g_control.actual_length;
     InterlockedExchange(&g_control_pending, 0);
@@ -1887,17 +1941,35 @@ static void SetupTick() {
     if (IsHwControlStage()) { CompleteHwControl(status, received); return; }
     if (status != 0) {
       if (g_setup_stage == kCaptureInactive) {
+        StartCapturePreRateOrActive();
+        return;
+      }
+      if (g_setup_stage == kCapturePreRate) {
+        UsbAudioCapSetupInfo |= 4u;
         ActivateCaptureInterface();
         return;
       }
-      if (g_setup_stage == kCaptureRate &&
-          uac::AllowRateBeforeInterfaceFallback(
-              g_capture_format.version, g_capture_format.fixed_48000,
-              g_capture_rate_fallback)) {
-        g_capture_rate_fallback = true;
-        UsbAudioCapSetupInfo |= 2u;
-        QueueControl(1, 11, 0, g_capture_format.interface_number, 0, 0,
-                     kCaptureFallbackInactive);
+      if (g_setup_stage == kCaptureRate) {
+        if ((UsbAudioCapSetupInfo & 4u) == 0u) {
+          g_capture_rate_programmed = true;
+          UsbAudioCapSetupInfo |= 2u;
+          VerifyCaptureRateOrInterface();
+          return;
+        }
+        if (uac::AllowRateBeforeInterfaceFallback(
+                g_capture_format.version, g_capture_format.fixed_48000,
+                g_capture_rate_fallback)) {
+          g_capture_rate_fallback = true;
+          UsbAudioCapSetupInfo |= 2u;
+          QueueControl(1, 11, 0, g_capture_format.interface_number, 0, 0,
+                       kCaptureFallbackInactive);
+          return;
+        }
+      }
+      if (g_setup_stage == kVerifyCaptureRate) {
+        UsbAudioCapRateRead = 0xFFFFFFFFu;
+        QueueControl(0x81, 10, 0, g_capture_format.interface_number, 1,
+                     g_control_data, kVerifyCapture);
         return;
       }
       if (g_setup_stage == kVerifyCapture &&
@@ -1941,8 +2013,10 @@ static void SetupTick() {
       SetupFailed(status);
       return;
     }
-    if (g_setup_stage != kClock && received != g_control.trb.length) {
+    if (g_setup_stage != kClock && g_setup_stage != kVerifyCaptureRate &&
+        received != g_control.trb.length) {
       if (g_setup_stage == kCaptureInactive ||
+          g_setup_stage == kCapturePreRate ||
           g_setup_stage == kCaptureActive ||
           g_setup_stage == kCaptureRate ||
           g_setup_stage == kCaptureFallbackInactive ||
@@ -2003,6 +2077,9 @@ static void SetupTick() {
         ActivateInterface();
         break;
       case kCaptureInactive:
+        StartCapturePreRateOrActive();
+        break;
+      case kCapturePreRate:
         ActivateCaptureInterface();
         break;
       case kCaptureActive:
@@ -2014,6 +2091,8 @@ static void SetupTick() {
           QueueControl(0x22, 1, 0x0100,
                        g_capture_format.data.address, 3,
                        g_sample_rate, kCaptureRate);
+        else if (g_capture_rate_programmed)
+          VerifyCaptureRateOrInterface();
         else
           QueueControl(0x81, 10, 0, g_capture_format.interface_number, 1,
                        g_control_data, kVerifyCapture);
@@ -2028,6 +2107,16 @@ static void SetupTick() {
         break;
       case kCaptureRate:
         g_capture_rate_programmed = true;
+        VerifyCaptureRateOrInterface();
+        break;
+      case kVerifyCaptureRate:
+        if (received == 3) {
+          UsbAudioCapRateRead = (DWORD)g_control_data[0] |
+              ((DWORD)g_control_data[1] << 8) |
+              ((DWORD)g_control_data[2] << 16);
+        } else {
+          UsbAudioCapRateRead = 0xFFFFFFFEu;
+        }
         QueueControl(0x81, 10, 0, g_capture_format.interface_number, 1,
                      g_control_data, kVerifyCapture);
         break;
@@ -2130,10 +2219,12 @@ static void SetupTick() {
       UsbAudioControlDiagnostic[12] = now - g_control_issued;
       ++UsbAudioControlDiagnostic[14];
       if (g_setup_stage == kCaptureInactive ||
+          g_setup_stage == kCapturePreRate ||
           g_setup_stage == kCaptureActive ||
           g_setup_stage == kCaptureRate ||
           g_setup_stage == kCaptureFallbackInactive ||
           g_setup_stage == kCaptureFallbackRate ||
+          g_setup_stage == kVerifyCaptureRate ||
           g_setup_stage == kVerifyCapture)
         DisableCaptureAndFinish(0xe404);
       else
