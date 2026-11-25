@@ -10,6 +10,7 @@
 #include "downmix_51.h"
 #include "isoch_result.h"
 #include "settings_ini.h"
+#include "storage_gate.h"
 #include "uac_clock.h"
 #include "uac_descriptors.h"
 #include "unified_hooks.h"
@@ -189,6 +190,16 @@ int main(void) {
     assert(audio_settings::Get(t.entries[0].levels, audio_settings::Volume) == 75);
     assert(audio_settings::Get(t.entries[0].levels, audio_settings::MicGain) == 85);
     assert(audio_settings::Get(t.entries[0].levels, audio_settings::MicMute) == 1);
+    assert(audio_settings::Get(t.entries[0].levels, audio_settings::OutputMono) == 0);
+    t.entries[0].levels = audio_settings::Set(t.entries[0].levels, audio_settings::OutputMono, 1);
+    char fmt_buf[1024];
+    size_t fmt_len = 0;
+    assert(audio_settings::Format(t, fmt_buf, sizeof(fmt_buf), &fmt_len));
+    assert(strstr(fmt_buf, "output_mono=1") != NULL);
+    audio_settings::Table t2;
+    assert(audio_settings::Parse(fmt_buf, fmt_len, &t2));
+    assert(t2.count == 1);
+    assert(audio_settings::Get(t2.entries[0].levels, audio_settings::OutputMono) == 1);
   }
 
   // 6. UAC1 descriptor parsing (48 kHz stereo 16-bit playback)
@@ -496,6 +507,7 @@ int main(void) {
     float expected_l = 0.1f + 0.4f * 0.70710678f + 0.2f * 0.70710678f;
     float expected_r = -0.1f + 0.4f * 0.70710678f - 0.2f * 0.70710678f;
     assert(fabsf(l - expected_l) < 1e-5f && fabsf(r - expected_r) < 1e-5f);
+    assert(fabsf(uac::FoldStereoToMono(l, r) - 0.5f * (expected_l + expected_r)) < 1e-5f);
 
     // Downmix disabled passes L/R only
     uac::Downmix51SampleToStereo(buf, 0, false, &l, &r);
@@ -542,6 +554,30 @@ int main(void) {
     HubConfigParseBuffer(ini_ign, strlen(ini_ign), &cfg);
     assert(HubConfigShouldClaimAudioDevice(0x3537, 0x105F, &cfg) == 0);
     assert(HubConfigShouldClaimAudioDevice(0x03F0, 0x0B92, &cfg) == 1);
+  }
+
+  // 15. StorageGate lock & UI lifetime gating
+  {
+    StorageInitialize();
+    assert(StorageTryLock());
+    assert(!StorageTryLock());
+    StorageUnlock();
+    assert(StorageTryLock());
+    StorageUnlock();
+
+    assert(!StorageIsGuideOpen() && !StorageIsPanelOpen() && !StorageIsUiActive());
+    StorageGuideEnter();
+    assert(StorageIsGuideOpen() && StorageIsUiActive());
+    StoragePanelEnter();
+    assert(StorageIsPanelOpen() && StorageIsUiActive());
+    StorageGuideLeave();
+    assert(!StorageIsGuideOpen() && StorageIsPanelOpen() && StorageIsUiActive());
+    StoragePanelLeave();
+    assert(!StorageIsGuideOpen() && !StorageIsPanelOpen() && !StorageIsUiActive());
+    // Clamped extra leaves never go negative.
+    StorageGuideLeave();
+    StoragePanelLeave();
+    assert(!StorageIsUiActive());
   }
 
   printf("ALL_HOST_TESTS_PASSED\n");

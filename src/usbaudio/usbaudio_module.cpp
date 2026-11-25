@@ -14,6 +14,7 @@
 #include "detour.h"
 #include "hub_coordinator.h"
 #include "hub_config.h"
+#include "storage_gate.h"
 #include "usbaudio_module.h"
 
 extern "C" void ua_thunk_add_device_complete(void);
@@ -948,11 +949,16 @@ static DWORD WINAPI AudioWorker(void*) {
 }
 
 static DWORD WINAPI NotificationWorker(void*) {
+  DWORD last = GetTickCount();
   while (!HubIsUnloading()) {
     GuideUiTick();
     AudioNotificationTick();
     VoiceBindingTick();
     DiagnosticsTick();
+    DWORD now = GetTickCount();
+    DWORD gap = now - last;
+    last = now;
+    if (gap >= 1000u) DiagnosticsWorkerGap(gap);
     Sleep(100);
   }
   return 0;
@@ -1038,6 +1044,7 @@ int UsbAudioModuleInit(void* module) {
   if (Resolve(kernel, 412, &pc_to_file_header))
     pc_to_file_header((PVOID)DiagnosticsInitialize, &loader_entry);
   DiagnosticsInitialize(loader_entry, version->build);
+  StorageInitialize();
   SettingsInitialize();
 
   if (!Resolve(kernel, 759, &g_get_device_descriptor) ||

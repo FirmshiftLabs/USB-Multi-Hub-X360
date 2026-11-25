@@ -14,7 +14,11 @@ All credit for the original reverse engineering, kernel research, drivers, and f
    - Repository: https://github.com/TimeoutTim/usb-audio-x360
    - Role in Multi-Hub: 48 kHz USB Audio Class 1 & 2 (`UAC1` / `UAC2`) game audio output, USB microphone voice capture + live Guide mic level monitor, per-device INI persistence, and integrated Xbox 360 Guide mixer UI (`guide_ui`).
 
-3. **Xbox360-Series-Controllers-Native (`xa.xex`)** — by **Jacckii**
+3. **usb-audio-x360 (`exp/mono-downmix`)** — by **kixrr** (GPL-3.0)
+   - Repository: https://github.com/kixrr/usb-audio-x360
+   - Role in Multi-Hub: Hardware validation of the 6-channel MEC planar order & ITU-R BS.775 5.1 -> stereo downmix (`PR #20`), optional `Mono output` Guide checkbox & fold, and `StorageGate` / XUI scene transition persistence hardening against slow FAT32/FATX Guide stalls.
+
+4. **Xbox360-Series-Controllers-Native (`xa.xex`)** — by **Jacckii**
    - Repository: https://github.com/Jacckii/Xbox360-Series-Controllers-Native
    - Role in Multi-Hub: Native MT76 kernel class driver + GIP protocol stack for the official Microsoft Xbox Wireless Adapter (`0x045E:0x02FE` / `0x02E6`), plus the `get-firmware.cmd` official Microsoft Update CAB downloader.
 

@@ -300,6 +300,7 @@ BOOL WriteFile(HANDLE file, LPCVOID buffer, DWORD to_write,
 BOOL FlushFileBuffers(HANDLE file);
 DWORD SetFilePointer(HANDLE file, LONG distance, PLONG distance_high,
                      DWORD move_method);
+BOOL SetEndOfFile(HANDLE file);
 DWORD GetFileSize(HANDLE file, LPDWORD size_high);
 DWORD GetFileAttributesA(LPCSTR filename);
 BOOL DeleteFileA(LPCSTR filename);

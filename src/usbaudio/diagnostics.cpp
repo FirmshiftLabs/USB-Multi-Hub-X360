@@ -3,6 +3,7 @@
 
 #include "playback_profile.h"
 #include "capture_profile.h"
+#include "storage_gate.h"
 
 #include <stdarg.h>
 #include <stddef.h>
@@ -19,9 +20,12 @@ namespace {
 
 const DWORD kDiagnosticSchema = 1;
 const DWORD kMaximumLogBytes = 256 * 1024;
-const unsigned kEventSlots = 8;
+const unsigned kEventSlots = 16;
 const unsigned kValueCount = 20;
 const unsigned kPayloadBytes = 0x400;
+// Format one batch into a static buffer and write in a single WriteFile call,
+// avoiding CRT stdio locks while the Xbox Guide owns the screen.
+const unsigned kWriteBufferBytes = 16 * 1024;
 
 enum EventType {
   kEventStartup = 1,
@@ -33,6 +37,9 @@ enum EventType {
   kEventDisconnected = 7,
   kEventBootScan = 8,
   kEventGuideUi = 9,
+  kEventUi = 10,
+  kEventStorage = 11,
+  kEventWorkerGap = 12,
 };
 
 struct Event {
@@ -48,11 +55,41 @@ struct Slot {
   Event event;
 };
 
+struct TextBuffer {
+  TextBuffer(char* data, size_t capacity)
+      : data(data), capacity(capacity), length(0), overflow(false) {}
+  void Append(const char* format, ...) {
+    if (overflow || length + 1 >= capacity) {
+      overflow = true;
+      return;
+    }
+    va_list args;
+    va_start(args, format);
+    int written = hub_vsnprintf(data + length, capacity - length, format, args);
+    va_end(args);
+    if (written < 0 || (size_t)written >= capacity - length) {
+      data[capacity - 1] = 0;
+      length = capacity - 1;
+      overflow = true;
+      return;
+    }
+    length += (size_t)written;
+  }
+  char* data;
+  size_t capacity;
+  size_t length;
+  bool overflow;
+};
+
 static Slot g_slots[kEventSlots];
 static volatile LONG g_next_slot = 0;
 static volatile LONG g_dropped = 0;
 static char g_log_path[MAX_PATH];
 static char g_old_log_path[MAX_PATH];
+static char g_write_buffer[kWriteBufferBytes];
+// Kept open while Guide UI is active so scene transitions avoid create/close
+// traffic on the volume; closed after each batch outside the Guide.
+static HANDLE g_log_file = INVALID_HANDLE_VALUE;
 static bool g_initialized = false;
 static bool g_module_path_resolved = false;
 static const char kFallbackLogPath[] = "\\Device\\Mass0\\Plugins\\usb_audio360.log";
@@ -77,24 +114,6 @@ struct LoaderEntryPrefix {
   UNICODE_STRING full_name;
 };
 
-static void DiagWriteRaw(HANDLE file, const char* data, DWORD len) {
-  DWORD written = 0;
-  if (file != INVALID_HANDLE_VALUE && data && len > 0) {
-    WriteFile(file, data, len, &written, NULL);
-  }
-}
-
-static void DiagPrintf(HANDLE file, const char* fmt, ...) {
-  char line[512];
-  va_list ap;
-  va_start(ap, fmt);
-  int n = hub_vsnprintf(line, sizeof(line), fmt, ap);
-  va_end(ap);
-  if (n <= 0) return;
-  DWORD len = (DWORD)((size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1);
-  DiagWriteRaw(file, line, len);
-}
-
 static void Queue(DWORD type, const DWORD* values, unsigned value_count,
                   const void* payload, DWORD payload_length) {
   if (!g_initialized) return;
@@ -118,21 +137,40 @@ static void Queue(DWORD type, const DWORD* values, unsigned value_count,
   InterlockedIncrement(&g_dropped);
 }
 
+static void CloseLog() {
+  if (g_log_file != INVALID_HANDLE_VALUE) {
+    CloseHandle(g_log_file);
+    g_log_file = INVALID_HANDLE_VALUE;
+  }
+}
+
+static HANDLE OpenAppend() {
+  if (g_log_file != INVALID_HANDLE_VALUE) return g_log_file;
+  g_log_file = CreateFileA(g_log_path, GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE |
+                               FILE_SHARE_DELETE,
+                           NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (g_log_file != INVALID_HANDLE_VALUE)
+    SetFilePointer(g_log_file, 0, NULL, FILE_END);
+  return g_log_file;
+}
+
 static void RotateIfNeeded() {
-  HANDLE existing = CreateFileA(g_log_path, GENERIC_READ, FILE_SHARE_READ,
-                                NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (StorageIsUiActive()) return;
+  HANDLE existing = OpenAppend();
   if (existing == INVALID_HANDLE_VALUE) return;
   DWORD high = 0;
   DWORD size = GetFileSize(existing, &high);
-  CloseHandle(existing);
-  if (size == INVALID_FILE_ATTRIBUTES && !high) return;
+  if (size == INVALID_SET_FILE_POINTER && !high) return;
   if (!high && size < kMaximumLogBytes) return;
+  CloseLog();
   DeleteFileA(g_old_log_path);
   MoveFileA(g_log_path, g_old_log_path);
 }
 
 static bool SetLogPath(const char* path) {
   if (!path || strlen(path) + 5 > sizeof(g_old_log_path)) return false;
+  CloseLog();
   strcpy(g_log_path, path);
   strcpy(g_old_log_path, path);
   strcat(g_old_log_path, ".old");
@@ -178,8 +216,8 @@ static const char* StageName(DWORD stage) {
   return stage < sizeof(names) / sizeof(names[0]) ? names[stage] : "unknown";
 }
 
-static void WriteFormat(HANDLE file, size_t index, const uac::Format& f) {
-  DiagPrintf(file,
+static void WriteFormat(TextBuffer& out, size_t index, const uac::Format& f) {
+  out.Append(
       "  format[%u] uac=%u cfg=%u ac_if=%u as_if=%u alt=%u channels=%u "
       "bytes=%u valid_bits=%u direction=%s terminal=%u clock=%u sync=%u "
       "data=0x%02x/%u/interval%u feedback=0x%02x/%u/interval%u "
@@ -198,41 +236,35 @@ static void WriteFormat(HANDLE file, size_t index, const uac::Format& f) {
       uac::SupportedFullSpeedCapture(f) ? 1 : 0);
 }
 
-static void WriteConfiguration(HANDLE file, const Event& event) {
+static void WriteConfiguration(TextBuffer& out, const Event& event) {
   uac::Format formats[32];
   size_t count = 0;
   uac::Result result = uac::Discover(event.payload, event.payload_length,
                                      formats, 32, &count);
-  DiagPrintf(file, "tick=%lu event=configuration bytes=%lu discover=%u formats=%u\n",
+  out.Append("tick=%lu event=configuration bytes=%lu discover=%u formats=%u\n",
              event.tick, event.payload_length, (unsigned)result, (unsigned)count);
   for (size_t index = 0; index < count; ++index)
-    WriteFormat(file, index, formats[index]);
+    WriteFormat(out, index, formats[index]);
   for (DWORD offset = 0; offset < event.payload_length; offset += 16) {
-    char line[96];
-    int pos = hub_snprintf(line, sizeof(line), "  descriptor %04lx:", offset);
+    out.Append("  descriptor %04lx:", offset);
     DWORD end = offset + 16;
     if (end > event.payload_length) end = event.payload_length;
-    for (DWORD index = offset; index < end && pos > 0 && (size_t)pos + 4 < sizeof(line); ++index) {
-      int k = hub_snprintf(line + pos, sizeof(line) - (size_t)pos, " %02x", event.payload[index]);
-      if (k > 0) pos += k;
-    }
-    if (pos > 0 && (size_t)pos + 2 <= sizeof(line)) {
-      line[pos++] = '\n';
-      DiagWriteRaw(file, line, (DWORD)pos);
-    }
+    for (DWORD index = offset; index < end; ++index)
+      out.Append(" %02x", event.payload[index]);
+    out.Append("\n");
   }
 }
 
-static void WriteEvent(HANDLE file, const Event& event) {
+static void WriteEvent(TextBuffer& out, const Event& event) {
   const DWORD* v = event.values;
   switch (event.type) {
     case kEventStartup:
-      DiagPrintf(file,
+      out.Append(
           "\n=== USB Multi-Hub (USB Audio) diagnostics schema=%lu kernel=%lu tick=%lu ===\n",
           v[0], v[1], event.tick);
       break;
     case kEventDevice:
-      DiagPrintf(file,
+      out.Append(
           "tick=%lu event=device decision=%s add_status=0x%08lx "
           "vid=%04lx pid=%04lx usb=%04lx device=%04lx "
           "device_class=%02lx/%02lx/%02lx configurations=%lu "
@@ -243,10 +275,10 @@ static void WriteEvent(HANDLE file, const Event& event) {
           v[15], v[16], v[17], RejectionName(v[17]));
       break;
     case kEventConfiguration:
-      WriteConfiguration(file, event);
+      WriteConfiguration(out, event);
       break;
     case kEventSelected:
-      DiagPrintf(file,
+      out.Append(
           "tick=%lu event=selected uac=%lu cfg=%lu ac_if=%lu as_if=%lu "
           "alt=%lu data=0x%02lx/%lu feedback=0x%02lx/%lu "
           "bytes=%lu valid_bits=%lu sync=%lu clock=%lu feature=%lu\n",
@@ -254,7 +286,7 @@ static void WriteEvent(HANDLE file, const Event& event) {
           v[8], v[9], v[10], v[11], v[12], v[13]);
       break;
     case kEventFailure:
-      DiagPrintf(file,
+      out.Append(
           "tick=%lu event=failure error=0x%08lx stage=%lu(%s) "
           "request=0x%08lx index=0x%04lx status=0x%08lx received=%lu "
           "clock_error=%lu uac=%lu as_if=%lu alt=%lu data=0x%02lx/%lu "
@@ -263,23 +295,34 @@ static void WriteEvent(HANDLE file, const Event& event) {
           v[8], v[9], v[10], v[11], v[12], v[13]);
       break;
     case kEventStreaming:
-      DiagPrintf(file,
+      out.Append(
           "tick=%lu event=streaming hw_vol_set=%lu hw_vol_max=0x%04lx hw_vol_cur=0x%04lx hw_vol_err=0x%08lx "
           "cap_vol_set=%lu cap_vol_max=0x%04lx cap_vol_cur=0x%04lx cap_vol_err=0x%08lx\n",
           event.tick, v[0], v[1], v[3], v[2], v[4], v[5], v[6], v[7]);
       break;
     case kEventDisconnected:
-      DiagPrintf(file, "tick=%lu event=disconnected\n", event.tick);
+      out.Append("tick=%lu event=disconnected\n", event.tick);
       break;
     case kEventBootScan:
-      DiagPrintf(file,
+      out.Append(
           "tick=%lu event=boot_scan pass=%lu tier=%lu unrec_entries=%lu detail=0x%08lx attached=%lu\n",
           event.tick, v[0], v[1], v[2], v[3], v[4]);
       break;
     case kEventGuideUi:
-      DiagPrintf(file,
+      out.Append(
           "tick=%lu event=guide_ui stage=%lu status=0x%08lx\n",
           event.tick, v[0], v[1]);
+      break;
+    case kEventUi:
+      out.Append("tick=%lu event=ui tag=%s a=0x%08lx b=0x%08lx\n",
+                 event.tick, (const char*)event.payload, v[0], v[1]);
+      break;
+    case kEventStorage:
+      out.Append("tick=%lu event=storage tag=%s a=%lu b=%lu\n",
+                 event.tick, (const char*)event.payload, v[0], v[1]);
+      break;
+    case kEventWorkerGap:
+      out.Append("tick=%lu event=worker-gap gap_ms=%lu\n", event.tick, v[0]);
       break;
   }
 }
@@ -437,6 +480,23 @@ void DiagnosticsGuideUi(DWORD stage, DWORD status) {
   Queue(kEventGuideUi, values, 2, 0, 0);
 }
 
+void DiagnosticsUi(const char* tag, DWORD a, DWORD b) {
+  if (!tag) return;
+  DWORD values[2] = {a, b};
+  Queue(kEventUi, values, 2, tag, (DWORD)strlen(tag) + 1);
+}
+
+void DiagnosticsStorage(const char* tag, DWORD a, DWORD b) {
+  if (!tag) return;
+  DWORD values[2] = {a, b};
+  Queue(kEventStorage, values, 2, tag, (DWORD)strlen(tag) + 1);
+}
+
+void DiagnosticsWorkerGap(DWORD gap_ms) {
+  DWORD values[1] = {gap_ms};
+  Queue(kEventWorkerGap, values, 1, 0, 0);
+}
+
 void DiagnosticsTick() {
   if (!g_initialized) return;
   bool pending = g_dropped != 0;
@@ -444,29 +504,61 @@ void DiagnosticsTick() {
     pending = g_slots[index].state == 1;
   if (!pending) return;
 
+  // Never block behind the settings save: the notification thread also feeds
+  // audio notifications and Guide UI installation.
+  if (!StorageTryLock()) return;
+  DWORD started = GetTickCount();
   RotateIfNeeded();
-  HANDLE file = CreateFileA(g_log_path, GENERIC_READ | GENERIC_WRITE,
-                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+  HANDLE file = OpenAppend();
   if (file == INVALID_HANDLE_VALUE && strcmp(g_log_path, kFallbackLogPath) != 0) {
     SetLogPath(kFallbackLogPath);
     RotateIfNeeded();
-    file = CreateFileA(g_log_path, GENERIC_READ | GENERIC_WRITE,
-                       FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                       OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    file = OpenAppend();
   }
-  if (file == INVALID_HANDLE_VALUE) return;
-  SetFilePointer(file, 0, NULL, FILE_END);
+  if (file == INVALID_HANDLE_VALUE) {
+    StorageUnlock();
+    return;
+  }
 
+  TextBuffer out(g_write_buffer, sizeof(g_write_buffer));
   LONG dropped = InterlockedExchange(&g_dropped, 0);
   if (dropped)
-    DiagPrintf(file, "tick=%lu event=queue-overflow dropped=%ld\n",
+    out.Append("tick=%lu event=queue-overflow dropped=%ld\n",
                GetTickCount(), dropped);
+  unsigned consumed[kEventSlots];
+  unsigned consumed_count = 0;
   for (unsigned index = 0; index < kEventSlots; ++index) {
     Slot& slot = g_slots[index];
     if (InterlockedCompareExchange(&slot.state, -2, 1) != 1) continue;
-    WriteEvent(file, slot.event);
-    InterlockedExchange(&slot.state, 0);
+    size_t before = out.length;
+    WriteEvent(out, slot.event);
+    if (out.overflow) {
+      // Leave the slot pending so the next tick writes it cleanly instead of
+      // truncating an event mid-line.
+      out.length = before;
+      out.overflow = false;
+      InterlockedExchange(&slot.state, 1);
+      break;
+    }
+    consumed[consumed_count++] = index;
   }
-  CloseHandle(file);
+  DWORD written = 0;
+  bool wrote = true;
+  if (out.length) {
+    SetFilePointer(file, 0, NULL, FILE_END);
+    wrote = WriteFile(file, g_write_buffer, (DWORD)out.length, &written, NULL) != FALSE;
+  }
+  if (wrote) {
+    for (unsigned i = 0; i < consumed_count; ++i)
+      InterlockedExchange(&g_slots[consumed[i]].state, 0);
+  } else {
+    for (unsigned i = 0; i < consumed_count; ++i)
+      InterlockedExchange(&g_slots[consumed[i]].state, 1);
+    CloseLog();
+  }
+  if (!StorageIsUiActive()) CloseLog();
+  StorageUnlock();
+  DWORD elapsed = GetTickCount() - started;
+  if (elapsed >= 1000u || !wrote)
+    DiagnosticsStorage("log-write", elapsed, wrote ? written : 0xffffffffu);
 }

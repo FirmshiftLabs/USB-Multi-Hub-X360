@@ -57,6 +57,12 @@ inline void Downmix51SampleToStereo(const float* samples_6x256, int sample,
   *out_r = right;
 }
 
+// Collapse the post-downmix stereo pair into a single channel so mono
+// single-ear listening never peaks above the stereo signal it came from.
+static inline float FoldStereoToMono(float left, float right) {
+  return 0.5f * (left + right);
+}
+
 }  // namespace uac
 
 #endif  // USB_AUDIO360_DOWNMIX_51_H

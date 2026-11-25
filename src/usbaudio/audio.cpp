@@ -603,6 +603,7 @@ static void __cdecl RenderCaptureCallback(void*) {
   }
 
   const bool enable_downmix = HubConfigGet()->enable_stereo_downmix != 0;
+  const bool mono = AudioIsOutputMono() != FALSE;
   for (int sample = 0; sample < 256; ++sample) {
     float left = 0.0f;
     float right = 0.0f;
@@ -610,6 +611,11 @@ static void __cdecl RenderCaptureCallback(void*) {
                                  &left, &right);
     left *= gain;
     right *= gain;
+    if (mono) {
+      const float monaural = uac::FoldStereoToMono(left, right);
+      left = monaural;
+      right = monaural;
+    }
     if (test_playback) {
       // Isolate live monitoring in USB output only; HDMI and game voice stay
       // unchanged. A busy monitor buffer emits silence, never unrelated audio.
@@ -2328,6 +2334,14 @@ VOID AudioSetOutputMuted(BOOL muted) {
 
 BOOL AudioIsOutputMuted() {
   return SettingsGet(audio_settings::OutputMute) != 0;
+}
+
+VOID AudioSetOutputMono(BOOL mono) {
+  SettingsSet(audio_settings::OutputMono, mono ? 1 : 0);
+}
+
+BOOL AudioIsOutputMono() {
+  return SettingsGet(audio_settings::OutputMono) != 0;
 }
 
 VOID AudioSetMicrophoneMuted(BOOL muted) {

@@ -23,6 +23,7 @@ if(BUILD_HOST_TESTS)
     src/compat/xtl_compat.cpp
     src/compat/softfp_ppc.c
     src/usbaudio/settings_ini.cpp
+    src/usbaudio/storage_gate.cpp
     src/usbaudio/uac_descriptors.cpp
     src/usbaudio/uac_clock.cpp
     src/xadapter/core/sha256.c

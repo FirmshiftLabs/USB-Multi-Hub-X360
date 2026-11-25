@@ -7,6 +7,7 @@
 #include "diagnostics.h"
 #include "guide_icons.h"
 #include "guide_layout.h"
+#include "storage_gate.h"
 
 extern "C" void ua_thunk_xam_scene_create(void);
 extern "C" void ua_thunk_volume_create_instance(void);
@@ -203,6 +204,7 @@ HXUIOBJ Find(HXUIOBJ root, LPCWSTR id) {
 }
 
 struct VolumeScene {
+  DWORD scene_kind;  // 1 = VolumeScene
   HXUIOBJ object;
   HXUIOBJ volume_button;
   HXUIOBJ confirm_button;
@@ -217,16 +219,18 @@ struct VolumeScene {
   bool layout_ready, visible;
   bool expanded;
   bool synchronizing;
+  bool ui_entered;
 };
 
 struct SettingsScene {
+  DWORD scene_kind;  // 2 = SettingsScene
   HXUIOBJ object;
   HXUIOBJ back_button;
   HXUIOBJ gain_slider;
   HXUIOBJ gain_value;
   HXUIOBJ device_info;
   HXUIOBJ test_button, test_status;
-  HXUIOBJ volume_slider, volume_label, output_mute, mic_mute;
+  HXUIOBJ volume_slider, volume_label, output_mute, output_mono, mic_mute;
   HXUIOBJ meter, meter_label;
   HXUIOBJ properties_button;
   bool properties;
@@ -238,6 +242,18 @@ struct SettingsScene {
   BYTE user;
   bool focus_pending, testing, returning;
   bool synchronizing;
+  bool active, timer_armed, destroyed;
+  bool back_pending, properties_pending;
+  DWORD pending_since;
+  bool ui_entered;
+  LONG shown_mute, shown_mono, shown_mic_mute, shown_testing;
+  LONG shown_gain_enabled, shown_test_enabled, shown_mic_enabled;
+  LONG shown_meter_tenths;
+  DWORD shown_meter_color;
+  bool meter_ready;
+  WCHAR shown_status[96], shown_meter_label[96];
+  bool recording_ready, recording_visible;
+  bool nav_ready, nav_microphone;
 };
 const DWORD kSettingsRefreshTimer = 0x55534253;
 const DWORD kVolumeRefreshTimer = 0x55534256;
@@ -248,13 +264,26 @@ bool RegisterSettingsClass();
 bool OpenProperties(SettingsScene* state, BYTE user);
 void RefreshDeviceInfo(SettingsScene* state);
 
+HRESULT ArmSettingsTimer(HXUIOBJ object, SettingsScene* state) {
+  if (!state || state->destroyed || state->timer_armed) return S_OK;
+  HRESULT result = g_xui.set_timer(object, kSettingsRefreshTimer, 100);
+  if (SUCCEEDED(result)) state->timer_armed = true;
+  return result;
+}
+
+void DisarmSettingsTimer(HXUIOBJ object, SettingsScene* state) {
+  if (!state || !state->timer_armed) return;
+  g_xui.kill_timer(object, kSettingsRefreshTimer);
+  state->timer_armed = false;
+}
+
 bool DacConnected() {
   AudioDeviceInfo info;
   return AudioGetDeviceInfo(&info) && info.connected;
 }
 
 void RefreshRowVisibility(VolumeScene* state) {
-  if (!state || !state->layout_ready) return;
+  if (!state || !state->layout_ready || !g_xui.valid(state->object)) return;
   AudioDeviceInfo info;
   if (!AudioGetDeviceInfo(&info)) return;
   const bool visible = info.connected != FALSE;
@@ -274,7 +303,8 @@ void RefreshRowVisibility(VolumeScene* state) {
 }
 
 void Synchronize(VolumeScene* state) {
-  if (!state || !state->slider || state->synchronizing) return;
+  if (!state || !state->slider || state->synchronizing ||
+      !g_xui.valid(state->object)) return;
   state->synchronizing = true;
   LONG volume = AudioGetVolume();
   g_xui.set_slider(state->slider, volume);
@@ -293,6 +323,7 @@ HRESULT CreateVolumeImpl(HXUIOBJ, void** instance) {
     return E_OUTOFMEMORY;
   }
   memset(mem, 0, sizeof(VolumeScene));
+  ((VolumeScene*)mem)->scene_kind = 1;
   *instance = mem;
   return S_OK;
 }
@@ -305,12 +336,23 @@ HRESULT CreateSettingsImpl(HXUIOBJ, void** instance) {
     return E_OUTOFMEMORY;
   }
   memset(mem, 0, sizeof(SettingsScene));
+  ((SettingsScene*)mem)->scene_kind = 2;
   *instance = mem;
   return S_OK;
 }
 
 HRESULT DestroyStateImpl(void* instance) {
-  if (instance) ExFreePool(instance);
+  if (instance) {
+    DWORD kind = *(const DWORD*)instance;
+    if (kind == 1) {
+      VolumeScene* state = (VolumeScene*)instance;
+      if (state->ui_entered) { StorageGuideLeave(); state->ui_entered = false; }
+    } else if (kind == 2) {
+      SettingsScene* state = (SettingsScene*)instance;
+      if (state->ui_entered) { StoragePanelLeave(); state->ui_entered = false; }
+    }
+    ExFreePool(instance);
+  }
   return S_OK;
 }
 
@@ -339,7 +381,8 @@ bool MeterRectangle(HXUIOBJ object, float width, float height, DWORD color) {
 }
 
 void RefreshSettings(SettingsScene* state) {
-  if (!state || state->synchronizing) return;
+  if (!state || state->destroyed || state->synchronizing) return;
+  if (!g_xui.valid(state->object)) return;
   RefreshDeviceInfo(state);
   if (state->properties) return;
   state->synchronizing = true;
@@ -349,8 +392,18 @@ void RefreshSettings(SettingsScene* state) {
     if (focus == state->gain_slider || focus == state->mic_mute || focus == state->test_button)
       g_xui.set_user_focus(state->properties_button, g_xui.focus_user(focus));
   }
-  SetBool(state->gain_slider, L"Enabled", microphone);
-  SetBool(state->test_button, L"Enabled", microphone && !AudioIsMicrophoneMuted());
+  // Touch XUI controls only when values actually changed so idle ticks make
+  // zero redundant synchronous property calls.
+  const LONG gain_enabled = microphone ? 1 : 0;
+  if (gain_enabled != state->shown_gain_enabled) {
+    SetBool(state->gain_slider, L"Enabled", microphone);
+    state->shown_gain_enabled = gain_enabled;
+  }
+  const LONG test_enabled = (microphone && !AudioIsMicrophoneMuted()) ? 1 : 0;
+  if (test_enabled != state->shown_test_enabled) {
+    SetBool(state->test_button, L"Enabled", test_enabled != 0);
+    state->shown_test_enabled = test_enabled;
+  }
   LONG peak = 0;
   BOOL clipped = FALSE;
   AudioGetMicrophonePeak(&peak, &clipped);
@@ -364,14 +417,6 @@ void RefreshSettings(SettingsScene* state) {
     AudioKeepMicrophoneTestAlive();
     if (test == 0) state->testing = false;
   }
-  WCHAR status[96];
-  if (!microphone) wcscpy_s(status, L"No supported recording input is available.");
-  else if (AudioIsMicrophoneMuted()) wcscpy_s(status, L"Microphone muted. Level shown for adjustment.");
-  else wcscpy_s(status, state->testing
-      ? L"Use headphones. Game sound is temporarily replaced."
-      : L"Speak normally to check the level.");
-  g_xui.set_text(state->test_status, status);
-  SetCheck(state->test_button, state->testing);
   DWORD now = GetTickCount();
   if (clipped) { state->clipped_at = now; state->clip_latched = true; }
   if (!microphone || now - state->clipped_at >= 2000) state->clip_latched = false;
@@ -380,27 +425,79 @@ void RefreshSettings(SettingsScene* state) {
   if (db > 0) db = 0;
   state->meter_db -= 3; // 30 dB/s release; instantaneous rise from interval peak.
   if (db > state->meter_db) state->meter_db = db;
+  WCHAR status[96];
+  if (!microphone) wcscpy_s(status, L"No supported recording input is available.");
+  else if (AudioIsMicrophoneMuted()) wcscpy_s(status, L"Microphone muted. Level shown for adjustment.");
+  else wcscpy_s(status, state->testing
+      ? L"Use headphones. Game sound is temporarily replaced."
+      : L"Speak normally to check the level.");
+  if (state->clip_latched && microphone && !AudioIsMicrophoneMuted())
+    wcscpy_s(status, L"Too high. Lower the microphone level.");
+  if (wcscmp(status, state->shown_status) != 0) {
+    g_xui.set_text(state->test_status, status);
+    wcscpy_s(state->shown_status, status);
+  }
+  if ((LONG)state->testing != state->shown_testing) {
+    SetCheck(state->test_button, state->testing);
+    state->shown_testing = state->testing;
+  }
   DWORD color = state->clip_latched ? 0xffc52b22 :
       (state->meter_db >= -12 ? 0xffc58a16 : 0xff70a900);
-  MeterRectangle(state->meter, (state->meter_db + 60) * 4.0f, 10, color);
-  wcscpy_s(status, state->clip_latched ? L"Recording level: Too high" : L"Recording level");
-  if (state->clip_latched && microphone && !AudioIsMicrophoneMuted())
-    g_xui.set_text(state->test_status, L"Too high. Lower the microphone level.");
-  g_xui.set_text(state->meter_label, status);
-  SetUint(state->meter_label, L"TextColor", state->clip_latched ? 0xffc52b22 : 0xff333333, true);
+  const LONG tenths = (LONG)((state->meter_db + 60) * 10.0f);
+  if (!state->meter_ready || tenths != state->shown_meter_tenths ||
+      color != state->shown_meter_color) {
+    MeterRectangle(state->meter, (state->meter_db + 60) * 4.0f, 10, color);
+    state->meter_ready = true;
+    state->shown_meter_tenths = tenths;
+    state->shown_meter_color = color;
+  }
+  const WCHAR* label = state->clip_latched ? L"Recording level: Too high"
+                                           : L"Recording level";
+  if (wcscmp(label, state->shown_meter_label) != 0) {
+    wcscpy_s(state->shown_meter_label, label);
+    g_xui.set_text(state->meter_label, label);
+    SetUint(state->meter_label, L"TextColor",
+            state->clip_latched ? 0xffc52b22 : 0xff333333, true);
+  }
   LONG volume = AudioGetVolume();
   if (volume != state->volume) {
     state->volume = volume;
     g_xui.set_slider(state->volume_slider, volume);
   }
-  SetCheck(state->output_mute, AudioIsOutputMuted());
-  SetCheck(state->mic_mute, AudioIsMicrophoneMuted());
-  SetBool(state->mic_mute, L"Enabled", microphone);
-  const HXUIOBJ recording[] = {state->gain_slider, state->gain_value, state->mic_mute,
-      state->meter, state->meter_label, state->test_button, Find(state->object, L"MicPeakBackground")};
-  for (unsigned i = 0; i < _countof(recording); ++i) SetBool(recording[i], L"Show", microphone);
-  SetString(state->output_mute, L"NavDown", microphone ? L"MicrophoneGainSlider" : L"DevicePropertiesButton");
-  SetString(state->properties_button, L"NavUp", microphone ? L"MicrophoneTestButton" : L"SettingsOutputMute");
+  const LONG muted = AudioIsOutputMuted();
+  if (muted != state->shown_mute) {
+    SetCheck(state->output_mute, muted != 0);
+    state->shown_mute = muted;
+  }
+  const LONG mono = AudioIsOutputMono();
+  if (mono != state->shown_mono) {
+    SetCheck(state->output_mono, mono != 0);
+    state->shown_mono = mono;
+  }
+  const LONG mic_muted = AudioIsMicrophoneMuted();
+  if (mic_muted != state->shown_mic_mute) {
+    SetCheck(state->mic_mute, mic_muted != 0);
+    state->shown_mic_mute = mic_muted;
+  }
+  const LONG mic_enabled = microphone ? 1 : 0;
+  if (mic_enabled != state->shown_mic_enabled) {
+    SetBool(state->mic_mute, L"Enabled", microphone);
+    state->shown_mic_enabled = mic_enabled;
+  }
+  if (!state->recording_ready || state->recording_visible != microphone) {
+    const HXUIOBJ recording[] = {state->gain_slider, state->gain_value, state->mic_mute,
+        state->meter, state->meter_label, state->test_button, Find(state->object, L"MicPeakBackground")};
+    for (unsigned i = 0; i < _countof(recording); ++i) SetBool(recording[i], L"Show", microphone);
+    state->recording_ready = true;
+    state->recording_visible = microphone;
+  }
+  if (!state->nav_ready || state->nav_microphone != microphone) {
+    SetString(state->output_mute, L"NavDown", L"SettingsOutputMono");
+    SetString(state->output_mono, L"NavDown", microphone ? L"MicrophoneGainSlider" : L"DevicePropertiesButton");
+    SetString(state->properties_button, L"NavUp", microphone ? L"MicrophoneTestButton" : L"SettingsOutputMono");
+    state->nav_ready = true;
+    state->nav_microphone = microphone;
+  }
   LONG gain = AudioGetMicrophoneGain();
   if (gain != state->gain) {
     state->gain = gain;
@@ -473,6 +570,21 @@ HRESULT APIENTRY SettingsObjectProc(HXUIOBJ object, XUIMessage* message,
   if (!state || !message) return S_OK;
   if (message->dwMessage == XM_INIT) {
     state->object = object;
+    state->active = true;
+    // Force the first refresh to publish every control.
+    state->shown_mute = state->shown_mono = state->shown_mic_mute = -1;
+    state->shown_testing = -1;
+    state->shown_gain_enabled = state->shown_test_enabled = -2;
+    state->shown_mic_enabled = -2;
+    state->shown_meter_tenths = 0x7fffffff;
+    state->shown_meter_color = 0;
+    state->meter_ready = false;
+    state->shown_status[0] = 0;
+    state->shown_meter_label[0] = 0;
+    state->recording_ready = state->nav_ready = false;
+    state->back_pending = state->properties_pending = false;
+    state->pending_since = 0;
+    DiagnosticsUi("settings-init", (DWORD)object, 0);
     state->back_button = Find(object, L"SettingsBackButton");
     state->gain_slider = Find(object, L"MicrophoneGainSlider");
     state->gain_value = Find(object, L"MicrophoneGainValue");
@@ -482,36 +594,57 @@ HRESULT APIENTRY SettingsObjectProc(HXUIOBJ object, XUIMessage* message,
     if (state->properties) {
       if (!state->back_button || !state->device_info) return E_FAIL;
       RefreshDeviceInfo(state);
-      return g_xui.set_timer(object, kSettingsRefreshTimer, 100);
+      if (!state->ui_entered) { StoragePanelEnter(); state->ui_entered = true; }
+      return ArmSettingsTimer(object, state);
     }
     state->test_button = Find(object, L"MicrophoneTestButton");
     state->test_status = Find(object, L"MicrophoneTestStatus");
     state->volume_slider = Find(object, L"SettingsVolumeSlider");
     state->volume_label = Find(object, L"SettingsVolumeLabel");
     state->output_mute = Find(object, L"SettingsOutputMute");
+    state->output_mono = Find(object, L"SettingsOutputMono");
     state->mic_mute = Find(object, L"SettingsMicMute");
     state->meter = Find(object, L"MicPeakFill");
     state->meter_label = Find(object, L"MicPeakLabel");
     if (!state->back_button || !state->gain_slider || !state->gain_value ||
         !state->device_info || !state->test_button || !state->test_status ||
         !state->volume_slider || !state->volume_label || !state->output_mute ||
+        !state->output_mono ||
         !state->mic_mute || !state->meter || !state->meter_label || !state->properties_button) return E_FAIL;
     state->gain = state->volume = -1;
     state->meter_db = -60;
     RefreshSettings(state);
-    return g_xui.set_timer(object, kSettingsRefreshTimer, 100);
+    if (!state->ui_entered) { StoragePanelEnter(); state->ui_entered = true; }
+    return ArmSettingsTimer(object, state);
   } else if (message->dwMessage == XM_TIMER && message->pvData &&
       message->cbData >= sizeof(XUIMessageTimer) &&
       ((XUIMessageTimer*)message->pvData)->nId == kSettingsRefreshTimer) {
-    if (state->focus_pending && !g_xui.in_transition(object)) {
+    if (state->destroyed || !g_xui.valid(object)) return S_OK;
+    if (state->back_pending) {
+      state->back_pending = false;
+      DiagnosticsUi("settings-nav-back", GetTickCount() - state->pending_since, 0);
+      SettingsBack(object, state->user);
+      return S_OK;
+    }
+    if (state->properties_pending) {
+      state->properties_pending = false;
+      DiagnosticsUi("settings-nav-properties", 0, 0);
+      OpenProperties(state, state->user);
+      return S_OK;
+    }
+    if (!state->active || g_xui.in_transition(object)) return S_OK;
+    if (!g_xui.tree_has_focus(object) && !state->focus_pending) return S_OK;
+    if (state->focus_pending) {
       g_xui.set_user_focus(state->properties ? state->back_button :
           (state->returning ? state->properties_button : state->volume_slider), state->user);
       state->focus_pending = false;
     }
     AudioDeviceInfo info;
-    if (AudioGetDeviceInfo(&info) && !info.connected && g_xui.tree_has_focus(object) && !g_xui.in_transition(object)) {
+    if (AudioGetDeviceInfo(&info) && !info.connected && g_xui.tree_has_focus(object)) {
       AudioStopMicrophoneTest();
-      SettingsBack(object, state->user);
+      state->back_pending = true;
+      state->pending_since = GetTickCount();
+      DiagnosticsUi("settings-device-gone", (DWORD)object, 0);
       return S_OK;
     }
     RefreshSettings(state);
@@ -522,6 +655,9 @@ HRESULT APIENTRY SettingsObjectProc(HXUIOBJ object, XUIMessage* message,
     if (transition == XUI_TRANSITION_TO || transition == XUI_TRANSITION_BACKTO) {
       state->returning = transition == XUI_TRANSITION_BACKTO;
       state->focus_pending = true;
+      state->active = true;
+      ArmSettingsTimer(object, state);
+      DiagnosticsUi("settings-enter", transition, (DWORD)object);
     }
   } else if (message->dwMessage == XM_TRANSITION_START && message->pvData &&
       message->cbData >= sizeof(XUIMessageTransition)) {
@@ -529,47 +665,61 @@ HRESULT APIENTRY SettingsObjectProc(HXUIOBJ object, XUIMessage* message,
     if (transition == XUI_TRANSITION_FROM || transition == XUI_TRANSITION_BACKFROM) {
       state->focus_pending = false;
       state->testing = false;
+      state->active = false;
+      state->back_pending = state->properties_pending = false;
       AudioStopMicrophoneTest();
+      DisarmSettingsTimer(object, state);
+      DiagnosticsUi("settings-leave", transition, (DWORD)object);
     }
   } else if (message->dwMessage == XM_DESTROY) {
+    state->destroyed = true;
+    state->active = false;
+    state->back_pending = state->properties_pending = false;
+    if (state->ui_entered) { StoragePanelLeave(); state->ui_entered = false; }
+    DisarmSettingsTimer(object, state);
     g_xui.kill_timer(object, kSettingsRefreshTimer);
     AudioStopMicrophoneTest();
+    DiagnosticsUi("settings-destroy", (DWORD)object, 0);
   } else if (message->dwMessage == XM_NOTIFY && message->pvData &&
            message->cbData >= sizeof(XUINotify)) {
     XUINotify* notify = (XUINotify*)message->pvData;
     if (notify->dwNotify == XN_VALUE_CHANGED &&
         notify->hObjSource == state->gain_slider && !state->synchronizing) {
       int gain = 0;
-      if (g_xui.get_slider(state->gain_slider, &gain) >= 0) {
+      if (g_xui.get_slider(state->gain_slider, &gain) >= 0)
         AudioSetMicrophoneGain(gain);
-        RefreshSettings(state);
-
-      }
       message->bHandled = TRUE;
     } else if (notify->dwNotify == XN_VALUE_CHANGED &&
         notify->hObjSource == state->volume_slider && !state->synchronizing) {
       int volume = 0;
       if (g_xui.get_slider(state->volume_slider, &volume) >= 0) AudioSetVolume(volume);
-      RefreshSettings(state);
       message->bHandled = TRUE;
     } else if (notify->dwNotify == XN_PRESS &&
-        (notify->hObjSource == state->output_mute || notify->hObjSource == state->mic_mute)) {
+        (notify->hObjSource == state->output_mute ||
+         notify->hObjSource == state->mic_mute ||
+         notify->hObjSource == state->output_mono)) {
       if (notify->hObjSource == state->output_mute) AudioSetOutputMuted(!AudioIsOutputMuted());
-      else AudioSetMicrophoneMuted(!AudioIsMicrophoneMuted());
-      RefreshSettings(state);
+      else if (notify->hObjSource == state->mic_mute) AudioSetMicrophoneMuted(!AudioIsMicrophoneMuted());
+      else AudioSetOutputMono(!AudioIsOutputMono());
+      DiagnosticsUi("settings-toggle", (DWORD)notify->hObjSource,
+                    (DWORD)AudioIsOutputMono());
       message->bHandled = TRUE;
     } else if (notify->dwNotify == XN_PRESS && notify->hObjSource == state->properties_button) {
-      OpenProperties(state, PressUser(notify));
+      state->user = PressUser(notify);
+      state->properties_pending = true;
+      state->pending_since = GetTickCount();
       message->bHandled = TRUE;
     } else if (notify->dwNotify == XN_PRESS &&
         notify->hObjSource == state->test_button) {
       if (state->testing) { AudioStopMicrophoneTest(); state->testing = false; }
       else state->testing = AudioStartMicrophoneTest() != FALSE;
-      RefreshSettings(state);
       message->bHandled = TRUE;
     } else if (notify->dwNotify == XN_PRESS &&
         notify->hObjSource == state->back_button) {
-      SettingsBack(object, PressUser(notify));
+      state->user = PressUser(notify);
+      DiagnosticsUi("settings-back", (DWORD)object, state->returning ? 1 : 0);
+      state->back_pending = true;
+      state->pending_since = GetTickCount();
       message->bHandled = TRUE;
     }
   }
@@ -589,9 +739,12 @@ HRESULT APIENTRY VolumeObjectProc(HXUIOBJ object, XUIMessage* message, void* ins
     state->dismiss_button = Find(object, L"VolumeDismissButton");
     state->title = Find(object, L"UsbAudioLabel");
     Synchronize(state);
+    if (!state->ui_entered) { StorageGuideEnter(); state->ui_entered = true; }
+    DiagnosticsUi("volume-init", (DWORD)object, 0);
   } else if (message->dwMessage == XM_TIMER && message->pvData &&
       message->cbData >= sizeof(XUIMessageTimer) &&
       ((XUIMessageTimer*)message->pvData)->nId == kVolumeRefreshTimer) {
+    if (!g_xui.valid(object)) return S_OK;
     RefreshRowVisibility(state);
     // External focus changes (including closing/switching the Guide) must
     // not leave a stale expanded row or steal focus back from the new view.
@@ -600,6 +753,8 @@ HRESULT APIENTRY VolumeObjectProc(HXUIOBJ object, XUIMessage* message, void* ins
     if (state->visible) Synchronize(state);
   } else if (message->dwMessage == XM_DESTROY) {
     g_xui.kill_timer(object, kVolumeRefreshTimer);
+    if (state->ui_entered) { StorageGuideLeave(); state->ui_entered = false; }
+    DiagnosticsUi("volume-destroy", (DWORD)object, 0);
   } else if (message->dwMessage == XM_NOTIFY && message->pvData &&
              message->cbData >= sizeof(XUINotify)) {
     XUINotify* notify = (XUINotify*)message->pvData;
@@ -739,7 +894,8 @@ HXUIOBJ CreateSettingsPanel(bool properties = false) {
     {XUI_CLASS_TEXT, L"DeviceInformationValue", 154, 76, 540, 22, L"USB Audio Device", 0, 11},
     {XUI_CLASS_BUTTON, L"SettingsBackButton", 0, 0, 0, 0, 0, 0, 0},
     {XUI_CLASS_FIGURE, L"SettingsDivider", 424, 110, 1, 279, 0, 0, 0},
-    {XUI_CLASS_BUTTON, L"DevicePropertiesButton", 144, 352, 260, 28, L"Device properties", L"XuiButtonGuide", 12}
+    {XUI_CLASS_BUTTON, L"DevicePropertiesButton", 144, 352, 260, 28, L"Device properties", L"XuiButtonGuide", 12},
+    {XUI_CLASS_CHECKBOX, L"SettingsOutputMono", 144, 244, 260, 28, L"Mono output", L"XuiCheckbox", 12}
   };
   const Element details[] = {
     {XUI_CLASS_LABEL, L"PropertiesTitle", 156, 36, 400, 25, L"Device Properties", L"Label_Head", 0},
@@ -750,7 +906,7 @@ HXUIOBJ CreateSettingsPanel(bool properties = false) {
   const Element* elements = properties ? details : controls;
   const unsigned count = properties ? _countof(details) : _countof(controls);
   HXUIOBJ scene = 0, children[_countof(controls)] = {0};
-  const unsigned focus[] = {2, 3, 5, 6, 11, 17};
+  const unsigned focus[] = {2, 3, 18, 5, 6, 11, 17};
   unsigned owned = 0;
   if (g_xui.create(L"UsbAudioSettingsScene", &scene) < 0 || !scene) goto fail;
   if (!ConfigureElement(scene, L"UsbAudioSettings", 852, 480, 0, 0) ||
@@ -845,6 +1001,8 @@ bool OpenProperties(SettingsScene* state, BYTE user) {
 
 bool OpenSettings(VolumeScene* state, BYTE user) {
   if (!state || !state->host_scene || !DacConnected() || !RegisterSettingsClass()) return false;
+  if (!g_xui.valid(state->host_scene) || g_xui.in_transition(state->object)) return false;
+  DiagnosticsUi("settings-open", (DWORD)state->object, (DWORD)user);
   // Expanded pages navigate from the outer HUDScene rather than its Media
   // tab. SceneCreateHook records the actual object
   // returned for GuideMain.xur; validate the observed native ID before use.
@@ -1108,6 +1266,7 @@ HRESULT SceneCreateImpl(LPCWSTR base, LPCWSTR path, void* data, HXUIOBJ* scene) 
     if (IsGuideMainScene(path) && g_xui.id(*scene, &id) >= 0 && id &&
         wcscmp(id, L"HUDScene") == 0) {
       g_guide_main_scene = *scene;
+      DiagnosticsUi("guide-scene", (DWORD)*scene, 0);
       // All object work is on the Guide thread; the audio worker never touches XUI.
       HXUIOBJ media = Find(*scene, L"Tab3");
       if (!media) {

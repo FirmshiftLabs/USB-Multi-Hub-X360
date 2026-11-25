@@ -77,6 +77,7 @@ CXX_SRCS=(
   src/usbaudio/detour.cpp
   src/usbaudio/guide_ui.cpp
   src/usbaudio/remote_volume.cpp
+  src/usbaudio/storage_gate.cpp
   src/usbaudio/settings.cpp
   src/usbaudio/settings_ini.cpp
   src/usbaudio/diagnostics.cpp

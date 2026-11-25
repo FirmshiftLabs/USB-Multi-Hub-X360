@@ -307,6 +307,29 @@ DWORD SetFilePointer(HANDLE file, LONG distance, PLONG distance_high,
   return new_pos.LowPart;
 }
 
+BOOL SetEndOfFile(HANDLE file) {
+  if (file == INVALID_HANDLE_VALUE) {
+    SetLastError(6u);
+    return FALSE;
+  }
+  IO_STATUS_BLOCK io = {};
+  BYTE pos_info[8] = {};
+  NTSTATUS st = NtQueryInformationFile(file, &io, pos_info, sizeof(pos_info),
+                                       14u /* FilePositionInformation */);
+  if (!NT_SUCCESS(st)) {
+    SetLastError(RtlNtStatusToDosError(st));
+    return FALSE;
+  }
+  st = NtSetInformationFile(file, &io, pos_info, sizeof(pos_info),
+                            20u /* FileEndOfFileInformation */);
+  if (!NT_SUCCESS(st)) {
+    SetLastError(RtlNtStatusToDosError(st));
+    return FALSE;
+  }
+  SetLastError(0);
+  return TRUE;
+}
+
 DWORD GetFileSize(HANDLE file, LPDWORD size_high) {
   if (file == INVALID_HANDLE_VALUE) {
     SetLastError(6u);
@@ -558,6 +581,11 @@ void hub_LeaveCriticalSection(LPCRITICAL_SECTION cs) { (void)cs; }
 DWORD HubXamUserGetSigninState(DWORD user_index) {
   (void)user_index;
   return eXUserSigninState_NotSignedIn;
+}
+
+BOOL SetEndOfFile(HANDLE file) {
+  (void)file;
+  return FALSE;
 }
 
 #endif  // !HUB_HOST_BUILD
