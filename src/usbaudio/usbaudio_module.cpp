@@ -194,6 +194,11 @@ static volatile DeviceHandle* g_playback_handle = 0;
 static volatile HANDLE* g_executable_module_handle = 0;
 static usb_transport::DeviceClaimGate g_device_gate;
 static AudioHostApi g_audio_api;
+struct SavedUnrecEntry {
+  DeviceHandle* hub;
+  DWORD bits;
+};
+static SavedUnrecEntry g_saved_unrec[20] = {};
 static DWORD g_boot_unrec_masks[4] = {0, 0, 0, 0};
 static DWORD g_boot_reset_done_masks[4] = {0, 0, 0, 0};
 
@@ -416,16 +421,17 @@ static bool RootHubContainsOnlyTarget(DeviceHandle* root,
   return true;
 }
 
-static DWORD UnrecognizedPortMaskForHub(DeviceHandle* root) {
+static DWORD UnrecognizedPortMaskForHub(DeviceHandle* target_hub) {
   const DWORD kUnrecognizedTable = 0x801A7FA0;
   const DWORD kUnrecognizedCount = 20;
   DWORD mask = 0;
-  if (!root) return 0;
+  if (!target_hub) return 0;
   for (DWORD i = 0; i < kUnrecognizedCount; ++i) {
     DeviceHandle* hub =
         *(DeviceHandle* volatile*)(kUnrecognizedTable + i * 8);
     DWORD bits = *(volatile DWORD*)(kUnrecognizedTable + i * 8 + 4);
-    if (hub == root) mask |= bits;
+    if (hub == target_hub) mask |= bits;
+    if (g_saved_unrec[i].hub == target_hub) mask |= g_saved_unrec[i].bits;
   }
   return mask;
 }
@@ -478,10 +484,75 @@ static void RunResetAllUnrecognizedOnDpc(void* context) {
 }
 
 static void CaptureBootUnrecognizedMasks() {
+  const DWORD kUnrecognizedTable = 0x801A7FA0;
+  const DWORD kUnrecognizedCount = 20;
+  for (DWORD i = 0; i < kUnrecognizedCount; ++i) {
+    DeviceHandle* hub =
+        *(DeviceHandle* volatile*)(kUnrecognizedTable + i * 8);
+    DWORD bits = *(volatile DWORD*)(kUnrecognizedTable + i * 8 + 4);
+    if (!hub || !bits) continue;
+    for (DWORD j = 0; j < 20; ++j) {
+      if (g_saved_unrec[j].hub == hub) {
+        g_saved_unrec[j].bits |= bits;
+        break;
+      }
+      if (!g_saved_unrec[j].hub) {
+        g_saved_unrec[j].hub = hub;
+        g_saved_unrec[j].bits = bits;
+        break;
+      }
+    }
+  }
   if (!g_get_root_hub_device_node) return;
   for (DWORD controller = 0; controller < 4; ++controller) {
     DeviceHandle* root = g_get_root_hub_device_node(controller);
     if (root) g_boot_unrec_masks[controller] |= UnrecognizedPortMaskForHub(root);
+  }
+}
+
+static void InspectExternalHubForBootRecovery(const BYTE* pool,
+                                              DeviceHandle* hub_dev,
+                                              bool has_playback,
+                                              bool* out_unsafe,
+                                              bool* out_active_audio,
+                                              bool* out_unclaimed_xinput,
+                                              bool* out_unrec_audio) {
+  *out_unsafe = false;
+  *out_active_audio = false;
+  *out_unclaimed_xinput = false;
+  *out_unrec_audio = false;
+  if (!pool || !hub_dev || !g_get_port_device_node) {
+    *out_unsafe = true;
+    return;
+  }
+  const DWORD hub_unrec = UnrecognizedPortMaskForHub(hub_dev);
+  for (DWORD port = 0; port < 8; ++port) {
+    DeviceHandle* child = g_get_port_device_node(hub_dev, port);
+    if (!child) continue;
+    if (!InNodePool(pool, child)) {
+      *out_unsafe = true;
+      return;
+    }
+    UsbInterfaceDescriptor* cifd =
+        g_get_interface_descriptor ? g_get_interface_descriptor(child) : 0;
+    if (!cifd || cifd->interface_class == 0x08u ||
+        cifd->interface_class == 0x09u) {
+      *out_unsafe = true;
+      return;
+    }
+    if (child == (DeviceHandle*)g_playback_handle ||
+        child->driver == g_extension ||
+        (has_playback && cifd->interface_class == 0x01u)) {
+      *out_active_audio = true;
+    }
+    if (child->driver == 0 && cifd->interface_class == 0xFFu &&
+        cifd->interface_subclass == 0x5Du) {
+      *out_unclaimed_xinput = true;
+    } else if (!has_playback && (hub_unrec & (1u << port)) != 0u &&
+               !(cifd->interface_class == 0xFFu &&
+                 cifd->interface_subclass == 0x5Du && child->driver != 0)) {
+      *out_unrec_audio = true;
+    }
   }
 }
 
@@ -507,6 +578,18 @@ static bool HasPendingBootXInputRecovery() {
               ifd ? ifd->interface_class : 0,
               ifd ? ifd->interface_subclass : 0)) {
         return true;
+      }
+      if (ifd && ifd->interface_class == 0x09u) {
+        bool unsafe = false, active_audio = false;
+        bool unclaimed_xinput = false, unrec_audio = false;
+        InspectExternalHubForBootRecovery(pool, device, true, &unsafe,
+                                          &active_audio, &unclaimed_xinput,
+                                          &unrec_audio);
+        if (usb_boot::ShouldResetBootHubPort(
+                g_boot_reset_done_masks[controller], port, true, unsafe,
+                active_audio, unclaimed_xinput, unrec_audio)) {
+          return true;
+        }
       }
     }
   }
@@ -690,11 +773,23 @@ static bool TryResetTier3OhciComposite(DWORD pass, DWORD unrec_entries) {
       if (!device || !InNodePool(pool, device)) continue;
       UsbInterfaceDescriptor* ifd =
           g_get_interface_descriptor ? g_get_interface_descriptor(device) : 0;
-      if (!usb_boot::ShouldResetBootPort(
-              g_boot_unrec_masks[controller], g_boot_reset_done_masks[controller],
-              port, has_playback, device->driver != 0, ifd != 0,
-              ifd ? ifd->interface_class : 0,
-              ifd ? ifd->interface_subclass : 0)) {
+      bool reset_direct = usb_boot::ShouldResetBootPort(
+          g_boot_unrec_masks[controller], g_boot_reset_done_masks[controller],
+          port, has_playback, device->driver != 0, ifd != 0,
+          ifd ? ifd->interface_class : 0,
+          ifd ? ifd->interface_subclass : 0);
+      bool reset_hub = false;
+      if (!reset_direct && ifd && ifd->interface_class == 0x09u) {
+        bool unsafe = false, active_audio = false;
+        bool unclaimed_xinput = false, unrec_audio = false;
+        InspectExternalHubForBootRecovery(pool, device, has_playback, &unsafe,
+                                          &active_audio, &unclaimed_xinput,
+                                          &unrec_audio);
+        reset_hub = usb_boot::ShouldResetBootHubPort(
+            g_boot_reset_done_masks[controller], port, has_playback, unsafe,
+            active_audio, unclaimed_xinput, unrec_audio);
+      }
+      if (!reset_direct && !reset_hub) {
         continue;
       }
 
@@ -710,9 +805,10 @@ static bool TryResetTier3OhciComposite(DWORD pass, DWORD unrec_entries) {
         Sleep(500);
         attached = g_playback_handle != 0;
       }
-      DiagnosticsBootScan(pass, 3, unrec_entries,
-                          (controller << 8) | (port & 0xFFu),
-                          attached ? 1u : 0u);
+      DiagnosticsBootScan(
+          pass, 3, unrec_entries,
+          (reset_hub ? 0x10000u : 0u) | (controller << 8) | (port & 0xFFu),
+          attached ? 1u : 0u);
       if (attached && !HasPendingBootXInputRecovery()) return true;
     }
   }
@@ -976,7 +1072,7 @@ static DWORD WINAPI AudioWorker(void*) {
   DWORD late_stable_since = 0;
 
   while (!HubIsUnloading()) {
-    if (!did_pass2 && !g_playback_handle) {
+    if (!did_pass2 && (!g_playback_handle || HasPendingBootXInputRecovery())) {
       const DWORD tick_now = GetTickCount();
       if ((tick_now - boot_start) < 60000u || late_switched) {
         HANDLE now =

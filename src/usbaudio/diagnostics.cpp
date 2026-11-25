@@ -18,6 +18,7 @@ extern "C" volatile DWORD UsbAudioCapHwVolErr;
 extern "C" volatile DWORD UsbAudioCapSetupInfo;
 extern "C" volatile DWORD UsbAudioCapOpenStatus;
 extern "C" volatile DWORD UsbAudioCapRateRead;
+extern "C" volatile DWORD UsbAudioHidInitInfo;
 
 namespace {
 
@@ -217,7 +218,9 @@ static const char* StageName(DWORD stage) {
     "verify-capture", "name-language", "name-product", "name-manufacturer",
     "hw-unmute", "hw-volume-range", "hw-volume-set",
     "capture-inactive", "capture-fallback-inactive", "capture-fallback-rate",
-    "capture-pre-rate", "verify-capture-rate"
+    "capture-pre-rate", "verify-capture-rate",
+    "hid-set-idle", "hid-report-desc",
+    "hw-mute-cur", "hw-volume-cur", "hw-volume-min"
   };
   return stage < sizeof(names) / sizeof(names[0]) ? names[stage] : "unknown";
 }
@@ -304,9 +307,9 @@ static void WriteEvent(TextBuffer& out, const Event& event) {
       out.Append(
           "tick=%lu event=streaming hw_vol_set=%lu hw_vol_max=0x%04lx hw_vol_cur=0x%04lx hw_vol_err=0x%08lx "
           "cap_vol_set=%lu cap_vol_max=0x%04lx cap_vol_cur=0x%04lx cap_vol_err=0x%08lx "
-          "uac1_fb=%lu cap_sup=%lu cap_fb=%lu cap_setup_err=0x%08lx cap_open_st=0x%08lx cap_rate=%lu\n",
+          "uac1_fb=%lu cap_sup=%lu cap_fb=%lu cap_setup_err=0x%08lx cap_open_st=0x%08lx cap_rate=%lu hid_init=0x%lx\n",
           event.tick, v[0], v[1], v[3], v[2], v[4], v[5], v[6], v[7],
-          v[8], v[9], v[10], v[11], v[12], v[13]);
+          v[8], v[9], v[10], v[11], v[12], v[13], v[14]);
       break;
     case kEventMicDiag:
       out.Append(
@@ -471,7 +474,7 @@ void DiagnosticsFailure(DWORD error, DWORD stage, DWORD request,
 }
 
 void DiagnosticsStreaming() {
-  DWORD values[14] = {
+  DWORD values[15] = {
     UsbAudioActivationDiagnostic[13],
     UsbAudioActivationDiagnostic[14],
     UsbAudioActivationDiagnostic[12],
@@ -486,8 +489,9 @@ void DiagnosticsStreaming() {
     UsbAudioActivationDiagnostic[15],
     UsbAudioCapOpenStatus,
     UsbAudioCapRateRead,
+    UsbAudioHidInitInfo,
   };
-  Queue(kEventStreaming, values, 14, 0, 0);
+  Queue(kEventStreaming, values, 15, 0, 0);
 }
 
 void DiagnosticsMicDiag(DWORD cb_count, DWORD ok_pkts, DWORD zero_pkts,

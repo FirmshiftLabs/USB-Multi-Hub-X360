@@ -57,11 +57,17 @@ struct ClockEntity {
 const unsigned kMaxPlaybackFeatureUnits = 4;
 const unsigned kMaxCaptureFeatureUnits = 4;
 const unsigned kMaxFeatureChannels = 3;
+const unsigned kMaxSiblingHidInterfaces = 4;
 
 struct PlaybackFeatureUnit {
   Byte id;
   Byte mute_mask;    // bit c (0..2): channel c has writable Mute (CS=0x01)
   Byte volume_mask;  // bit c (0..2): channel c has readable+writable Volume (CS=0x02)
+};
+
+struct HidInterfaceInfo {
+  Byte interface_number;
+  unsigned short report_descriptor_length;
 };
 
 // Look up UAC2 clock entities in a specific AudioControl interface. Selectors
@@ -76,6 +82,10 @@ unsigned FindCaptureFeatureUnits(
     const Byte* configuration, size_t available, Byte control_interface,
     Byte version, Byte capture_streaming_output_terminal,
     PlaybackFeatureUnit* out_units, unsigned capacity);
+unsigned FindSiblingHidInterfaces(
+    const Byte* configuration, size_t available,
+    HidInterfaceInfo* out_hids, unsigned capacity,
+    bool* out_has_xinput);
 bool ControlReadable(Byte controls, unsigned selector);
 bool ControlWritable(Byte controls, unsigned selector);
 

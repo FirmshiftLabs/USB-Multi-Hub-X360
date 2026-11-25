@@ -492,4 +492,56 @@ unsigned FindCaptureFeatureUnits(const Byte* b, size_t available,
   }
   return out_count;
 }
+
+unsigned FindSiblingHidInterfaces(const Byte* b, size_t available,
+                                    HidInterfaceInfo* out_hids,
+                                    unsigned capacity,
+                                    bool* out_has_xinput) {
+  if (out_has_xinput) *out_has_xinput = false;
+  size_t total = 0;
+  if (!Validate(b, available, &total)) return 0;
+
+  unsigned count = 0;
+  bool in_hid = false;
+  unsigned current_hid_index = 0;
+  for (size_t o = b[0]; o < total; o += b[o]) {
+    const Byte* p = b + o;
+    if (p[1] == 4 && p[0] >= 9) {
+      if (p[5] == 0xFFu && p[6] == 0x5Du && out_has_xinput)
+        *out_has_xinput = true;
+      in_hid = (p[5] == 0x03u && p[3] == 0);
+      if (in_hid) {
+        const Byte if_num = p[2];
+        unsigned match = count;
+        for (unsigned i = 0; i < count; ++i) {
+          if (out_hids && out_hids[i].interface_number == if_num) {
+            match = i;
+            break;
+          }
+        }
+        if (match == count && out_hids && count < capacity) {
+          out_hids[count].interface_number = if_num;
+          out_hids[count].report_descriptor_length = 0;
+          current_hid_index = count;
+          ++count;
+        } else if (match < count) {
+          current_hid_index = match;
+        } else {
+          in_hid = false;
+        }
+      }
+    } else if (in_hid && p[1] == 0x21u && p[0] >= 9 && out_hids &&
+               current_hid_index < count) {
+      const unsigned num_desc = p[5];
+      for (unsigned k = 0; k < num_desc && 6u + k * 3u + 3u <= p[0]; ++k) {
+        if (p[6u + k * 3u] == 0x22u) {
+          out_hids[current_hid_index].report_descriptor_length =
+              (unsigned short)Read16(p + 6u + k * 3u + 1u);
+          break;
+        }
+      }
+    }
+  }
+  return count;
+}
 }  // namespace uac
