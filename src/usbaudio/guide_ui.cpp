@@ -713,6 +713,8 @@ HRESULT APIENTRY SettingsObjectProc(HXUIOBJ object, XUIMessage* message,
         notify->hObjSource == state->test_button) {
       if (state->testing) { AudioStopMicrophoneTest(); state->testing = false; }
       else state->testing = AudioStartMicrophoneTest() != FALSE;
+      DiagnosticsUi("settings-mic-test", state->testing ? 1u : 0u,
+                    (DWORD)AudioGetMicrophoneGain());
       message->bHandled = TRUE;
     } else if (notify->dwNotify == XN_PRESS &&
         notify->hObjSource == state->back_button) {

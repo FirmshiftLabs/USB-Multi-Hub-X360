@@ -9,10 +9,12 @@
 #include "hub_config.h"
 #include "downmix_51.h"
 #include "isoch_result.h"
+#include "mic_pcm.h"
 #include "settings_ini.h"
 #include "storage_gate.h"
 #include "uac_clock.h"
 #include "uac_descriptors.h"
+#include "uac_setup_policy.h"
 #include "unified_hooks.h"
 #include "xtl.h"
 #include "xui.h"
@@ -578,6 +580,64 @@ int main(void) {
     StorageGuideLeave();
     StoragePanelLeave();
     assert(!StorageIsUiActive());
+  }
+
+  // 16. Stereo-to-mono microphone downmix & UAC1 capture fallback policy
+  {
+    auto pack_frames = [](unsigned char* dst, size_t n, short l, short r) {
+      for (size_t i = 0; i < n; ++i) {
+        unsigned short ul = (unsigned short)l;
+        unsigned short ur = (unsigned short)r;
+        dst[i * 4 + 0] = (unsigned char)(ul & 0xFFu);
+        dst[i * 4 + 1] = (unsigned char)(ul >> 8);
+        dst[i * 4 + 2] = (unsigned char)(ur & 0xFFu);
+        dst[i * 4 + 3] = (unsigned char)(ur >> 8);
+      }
+    };
+    unsigned char raw[48 * 4];
+    short mono[48];
+    usb_mic::StereoToMonoDownmixer downmixer;
+
+    // Duplicated in-phase stereo L == R -> bit-exact L
+    downmixer.Reset();
+    pack_frames(raw, 48, 2500, 2500);
+    downmixer.Downmix(raw, 48, mono);
+    assert(downmixer.mode() == 0);
+    assert(mono[0] == 2500 && mono[47] == 2500);
+
+    // Differential anti-phase L == -R -> recovers +4000 instead of 0
+    downmixer.Reset();
+    pack_frames(raw, 48, 4000, -4000);
+    downmixer.Downmix(raw, 48, mono);
+    assert(downmixer.mode() == 1);
+    assert(mono[0] == 4000 && mono[47] == 4000);
+
+    // Full-scale anti-phase (32767, -32768) -> saturates cleanly to 32767
+    pack_frames(raw, 48, 32767, -32768);
+    downmixer.Downmix(raw, 48, mono);
+    assert(mono[0] == 32767);
+
+    // Left-only mic -> preserves full 3000 without -6 dB attenuation
+    downmixer.Reset();
+    pack_frames(raw, 48, 3000, 0);
+    downmixer.Downmix(raw, 48, mono);
+    assert(downmixer.mode() == 2);
+    assert(mono[0] == 3000);
+
+    // Right-only mic -> preserves full -3000 without -6 dB attenuation
+    downmixer.Reset();
+    pack_frames(raw, 48, 0, -3000);
+    downmixer.Downmix(raw, 48, mono);
+    assert(downmixer.mode() == 3);
+    assert(mono[0] == -3000);
+
+    // UAC1 capture setup & inactive-rate fallback transitions
+    assert(uac::ActionAfterActive(1, true, false, false) == uac::kProgramEndpointRate);
+    assert(uac::ActionAfterActive(1, true, false, true) == uac::kVerifyStreamingInterface);
+    assert(uac::ActionAfterActive(1, false, true, false) == uac::kVerifyStreamingInterface);
+    assert(uac::AllowRateBeforeInterfaceFallback(1, false, false));
+    assert(!uac::AllowRateBeforeInterfaceFallback(1, false, true));
+    assert(!uac::AllowRateBeforeInterfaceFallback(1, true, false));
   }
 
   printf("ALL_HOST_TESTS_PASSED\n");

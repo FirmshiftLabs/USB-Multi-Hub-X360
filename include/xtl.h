@@ -339,6 +339,9 @@ static inline void __isync(void) { __asm__ volatile("isync" ::: "memory"); }
 static inline void __dcbst(const volatile void* addr) {
   __asm__ volatile("dcbst 0, %0" :: "r"(addr) : "memory");
 }
+static inline void __dcbf(const volatile void* addr) {
+  __asm__ volatile("dcbf 0, %0" :: "r"(addr) : "memory");
+}
 static inline void __icbi(const volatile void* addr) {
   __asm__ volatile("icbi 0, %0" :: "r"(addr) : "memory");
 }
@@ -349,6 +352,7 @@ static inline void __sync(void) {}
 static inline void __lwsync(void) {}
 static inline void __isync(void) {}
 static inline void __dcbst(const volatile void* addr) { (void)addr; }
+static inline void __dcbf(const volatile void* addr) { (void)addr; }
 static inline void __icbi(const volatile void* addr) { (void)addr; }
 #endif
 

@@ -956,9 +956,9 @@ static DWORD WINAPI NotificationWorker(void*) {
     VoiceBindingTick();
     DiagnosticsTick();
     DWORD now = GetTickCount();
-    DWORD gap = now - last;
+    LONG gap = (LONG)(now - last);
     last = now;
-    if (gap >= 1000u) DiagnosticsWorkerGap(gap);
+    if (gap >= 1000) DiagnosticsWorkerGap((DWORD)gap);
     Sleep(100);
   }
   return 0;

@@ -15,6 +15,8 @@ extern "C" volatile DWORD UsbAudioCapHwVolSet;
 extern "C" volatile DWORD UsbAudioCapHwVolMax;
 extern "C" volatile DWORD UsbAudioCapHwVolCur;
 extern "C" volatile DWORD UsbAudioCapHwVolErr;
+extern "C" volatile DWORD UsbAudioCapSetupInfo;
+extern "C" volatile DWORD UsbAudioCapOpenStatus;
 
 namespace {
 
@@ -40,6 +42,7 @@ enum EventType {
   kEventUi = 10,
   kEventStorage = 11,
   kEventWorkerGap = 12,
+  kEventMicDiag = 13,
 };
 
 struct Event {
@@ -211,7 +214,8 @@ static const char* StageName(DWORD stage) {
     "verify-mute", "verify-volume", "uac1-fallback-inactive",
     "uac1-fallback-rate", "capture-active", "capture-rate",
     "verify-capture", "name-language", "name-product", "name-manufacturer",
-    "hw-unmute", "hw-volume-range", "hw-volume-set"
+    "hw-unmute", "hw-volume-range", "hw-volume-set",
+    "capture-inactive", "capture-fallback-inactive", "capture-fallback-rate"
   };
   return stage < sizeof(names) / sizeof(names[0]) ? names[stage] : "unknown";
 }
@@ -297,8 +301,18 @@ static void WriteEvent(TextBuffer& out, const Event& event) {
     case kEventStreaming:
       out.Append(
           "tick=%lu event=streaming hw_vol_set=%lu hw_vol_max=0x%04lx hw_vol_cur=0x%04lx hw_vol_err=0x%08lx "
-          "cap_vol_set=%lu cap_vol_max=0x%04lx cap_vol_cur=0x%04lx cap_vol_err=0x%08lx\n",
-          event.tick, v[0], v[1], v[3], v[2], v[4], v[5], v[6], v[7]);
+          "cap_vol_set=%lu cap_vol_max=0x%04lx cap_vol_cur=0x%04lx cap_vol_err=0x%08lx "
+          "uac1_fb=%lu cap_sup=%lu cap_fb=%lu cap_setup_err=0x%08lx cap_open_st=0x%08lx\n",
+          event.tick, v[0], v[1], v[3], v[2], v[4], v[5], v[6], v[7],
+          v[8], v[9], v[10], v[11], v[12]);
+      break;
+    case kEventMicDiag:
+      out.Append(
+          "tick=%lu event=mic_diag cb=%lu ok_pkts=%lu zero_pkts=%lu "
+          "miss_pkts=%lu err_pkts=%lu last_st=0x%08lx last_len=%lu "
+          "peak_l=%lu peak_r=%lu decim_peak=%lu downmix=%lu\n",
+          event.tick, v[0], v[1], v[2], v[3], v[4], v[5], v[6],
+          v[7], v[8], v[9], v[10]);
       break;
     case kEventDisconnected:
       out.Append("tick=%lu event=disconnected\n", event.tick);
@@ -455,7 +469,7 @@ void DiagnosticsFailure(DWORD error, DWORD stage, DWORD request,
 }
 
 void DiagnosticsStreaming() {
-  DWORD values[8] = {
+  DWORD values[13] = {
     UsbAudioActivationDiagnostic[13],
     UsbAudioActivationDiagnostic[14],
     UsbAudioActivationDiagnostic[12],
@@ -464,8 +478,24 @@ void DiagnosticsStreaming() {
     UsbAudioCapHwVolMax,
     UsbAudioCapHwVolCur,
     UsbAudioCapHwVolErr,
+    UsbAudioActivationDiagnostic[10],
+    UsbAudioCapSetupInfo & 1u,
+    (UsbAudioCapSetupInfo >> 1) & 1u,
+    UsbAudioActivationDiagnostic[15],
+    UsbAudioCapOpenStatus,
   };
-  Queue(kEventStreaming, values, 8, 0, 0);
+  Queue(kEventStreaming, values, 13, 0, 0);
+}
+
+void DiagnosticsMicDiag(DWORD cb_count, DWORD ok_pkts, DWORD zero_pkts,
+                        DWORD miss_pkts, DWORD err_pkts, DWORD last_status,
+                        DWORD last_len, DWORD raw_peak_l, DWORD raw_peak_r,
+                        DWORD decim_peak, DWORD downmix_mode) {
+  DWORD values[11] = {
+    cb_count, ok_pkts, zero_pkts, miss_pkts, err_pkts, last_status,
+    last_len, raw_peak_l, raw_peak_r, decim_peak, downmix_mode,
+  };
+  Queue(kEventMicDiag, values, 11, 0, 0);
 }
 void DiagnosticsDisconnected() { Queue(kEventDisconnected, 0, 0, 0, 0); }
 

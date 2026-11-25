@@ -46,6 +46,10 @@ void DiagnosticsFailure(DWORD error, DWORD stage, DWORD request,
                         DWORD clock_error, const AudioProfile& profile,
                         const uac::Format& format);
 void DiagnosticsStreaming();
+void DiagnosticsMicDiag(DWORD cb_count, DWORD ok_pkts, DWORD zero_pkts,
+                        DWORD miss_pkts, DWORD err_pkts, DWORD last_status,
+                        DWORD last_len, DWORD raw_peak_l, DWORD raw_peak_r,
+                        DWORD decim_peak, DWORD downmix_mode);
 void DiagnosticsDisconnected();
 void DiagnosticsBootScan(DWORD pass, DWORD tier, DWORD unrec_entries,
                          DWORD detail, DWORD attached);
