@@ -25,6 +25,18 @@ inline bool MicrophoneSessionRestarted(unsigned int previous_tick,
       current_tick - previous_tick >= idle_threshold_ms;
 }
 
+// Re-latches the isochronous capture interface if the device delivers sustained
+// zero-length packets with zero valid frames across the check window.
+inline bool ShouldRelatchZeroPacketStall(unsigned int zero_pkts_since_check,
+                                         unsigned int ok_pkts_since_check,
+                                         unsigned int elapsed_since_relatch_ms,
+                                         unsigned char relatch_count) {
+  return relatch_count < 10 &&
+      ok_pkts_since_check == 0 &&
+      zero_pkts_since_check >= 350 &&
+      elapsed_since_relatch_ms >= 1500;
+}
+
 }  // namespace usb_audio360
 
 #endif  // USB_AUDIO360_MIC_PACKET_POLICY_H_

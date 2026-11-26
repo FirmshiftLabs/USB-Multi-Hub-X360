@@ -9,6 +9,7 @@
 #include "hub_config.h"
 #include "downmix_51.h"
 #include "isoch_result.h"
+#include "mic_packet_policy.h"
 #include "mic_pcm.h"
 #include "settings_ini.h"
 #include "storage_gate.h"
@@ -809,6 +810,16 @@ int main(void) {
     assert(own.pending() == 0);
   }
 
+  {
+    using usb_audio360::ShouldRelatchZeroPacketStall;
+    // Test 20: Continuous mid-session zero-packet stall relatch policy.
+    assert(!ShouldRelatchZeroPacketStall(349, 0, 1500, 2));
+    assert(!ShouldRelatchZeroPacketStall(350, 1, 1500, 2));
+    assert(!ShouldRelatchZeroPacketStall(350, 0, 1499, 2));
+    assert(!ShouldRelatchZeroPacketStall(350, 0, 1500, 10));
+    assert(ShouldRelatchZeroPacketStall(350, 0, 1500, 2));
+    assert(ShouldRelatchZeroPacketStall(700, 0, 2000, 9));
+  }
   printf("ALL_HOST_TESTS_PASSED\n");
   return 0;
 }

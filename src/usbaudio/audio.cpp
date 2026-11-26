@@ -298,6 +298,9 @@ static DWORD g_capture_warmup_started = 0;
 static bool g_mic_watch_sampled = false;
 static DWORD g_mic_watch_baseline = 0;
 static BYTE g_capture_relatch_count = 0;
+static DWORD g_mic_stall_ok_base = 0;
+static DWORD g_mic_stall_zero_base = 0;
+static DWORD g_last_relatch_tick = 0;
 static DWORD g_mic_cb_count = 0;
 static DWORD g_mic_ok_pkts = 0;
 static DWORD g_mic_zero_pkts = 0;
@@ -310,6 +313,8 @@ static DWORD g_mic_raw_peak_r = 0;
 static DWORD g_mic_decim_peak = 0;
 static DWORD g_mic_diag_since = 0;
 static bool g_mic_diag_logged = false;
+static LONG g_mic_diag_on_test_stop = 0;
+static BYTE g_mic_test_diag_count = 0;
 static SetupStage g_setup_stage = kHeader;
 static DWORD g_endpoint_phase_time = 0;
 static int g_endpoint_phase = 0;
@@ -597,6 +602,9 @@ static void ResetDeviceState() {
   g_mic_watch_sampled = false;
   g_mic_watch_baseline = 0;
   g_capture_relatch_count = 0;
+  g_mic_stall_ok_base = 0;
+  g_mic_stall_zero_base = 0;
+  g_last_relatch_tick = 0;
   g_capture_supported = false;
   g_mic_decimator.Reset();
   g_mic_downmixer.Reset();
@@ -612,6 +620,8 @@ static void ResetDeviceState() {
   g_mic_decim_peak = 0;
   g_mic_diag_since = 0;
   g_mic_diag_logged = false;
+  InterlockedExchange(&g_mic_diag_on_test_stop, 0);
+  g_mic_test_diag_count = 0;
   g_setup_stage = kHeader;
   g_endpoint_phase = 0;
   g_endpoint_phase_time = 0;
@@ -2959,7 +2969,8 @@ VOID AudioTick(const AudioHostApi* api) {
 #else
   if (!g_last_handle || !g_streaming || g_stopping) return;
   if (g_bridge_started && g_capture_supported && g_mic_active) {
-    const LONG elapsed = (LONG)(GetTickCount() - g_mic_diag_since);
+    const DWORD now_tick = GetTickCount();
+    const LONG elapsed = (LONG)(now_tick - g_mic_diag_since);
     if (!g_mic_watch_sampled && elapsed >= 60) {
       g_mic_watch_sampled = true;
       g_mic_watch_baseline = g_mic_ok_pkts;
@@ -2967,6 +2978,7 @@ VOID AudioTick(const AudioHostApi* api) {
                elapsed >= 160 && !g_control_pending &&
                g_setup_stage == kFinished) {
       g_capture_relatch_count = 1;
+      g_last_relatch_tick = now_tick;
       if (g_mic_ok_pkts == g_mic_watch_baseline) {
         UsbAudioCapSetupInfo |= 0x08u;
         QueueControl(1, 11, 0, g_capture_format.interface_number, 0, 0,
@@ -2975,7 +2987,28 @@ VOID AudioTick(const AudioHostApi* api) {
     } else if (g_capture_relatch_count == 1 && elapsed >= 1200 &&
                !g_control_pending && g_setup_stage == kFinished) {
       g_capture_relatch_count = 2;
+      g_mic_stall_ok_base = g_mic_ok_pkts;
+      g_mic_stall_zero_base = g_mic_zero_pkts;
+      g_last_relatch_tick = now_tick;
       if (g_mic_ok_pkts == 0) {
+        UsbAudioCapSetupInfo |= 0x20u;
+        QueueControl(1, 11, 0, g_capture_format.interface_number, 0, 0,
+                     kCaptureRelatchInactive);
+      }
+    } else if (g_capture_relatch_count >= 2 && !g_control_pending &&
+               g_setup_stage == kFinished) {
+      if (g_mic_ok_pkts != g_mic_stall_ok_base) {
+        g_mic_stall_ok_base = g_mic_ok_pkts;
+        g_mic_stall_zero_base = g_mic_zero_pkts;
+      } else if (usb_audio360::ShouldRelatchZeroPacketStall(
+                     (unsigned int)(g_mic_zero_pkts - g_mic_stall_zero_base),
+                     (unsigned int)(g_mic_ok_pkts - g_mic_stall_ok_base),
+                     (unsigned int)(now_tick - g_last_relatch_tick),
+                     g_capture_relatch_count)) {
+        ++g_capture_relatch_count;
+        g_mic_stall_ok_base = g_mic_ok_pkts;
+        g_mic_stall_zero_base = g_mic_zero_pkts;
+        g_last_relatch_tick = now_tick;
         UsbAudioCapSetupInfo |= 0x20u;
         QueueControl(1, 11, 0, g_capture_format.interface_number, 0, 0,
                      kCaptureRelatchInactive);
@@ -2993,12 +3026,22 @@ VOID AudioTick(const AudioHostApi* api) {
   if (g_bridge_started && g_capture_supported && !g_mic_diag_logged &&
       (LONG)(GetTickCount() - g_mic_diag_since) >= 2200) {
     g_mic_diag_logged = true;
-    DiagnosticsMicDiag(g_mic_cb_count, g_mic_ok_pkts, g_mic_zero_pkts,
-                       g_mic_miss_pkts, g_mic_err_pkts, g_mic_last_status,
-                       g_mic_last_len, g_mic_raw_peak_l, g_mic_raw_peak_r,
-                       g_mic_decim_peak, g_mic_downmixer.mode(),
-                       (UsbAudioCapSetupInfo >> 3) & 7u, g_hid_rx_count,
-                       g_hid_last_report);
+    DiagnosticsMicDiag(
+        g_mic_cb_count, g_mic_ok_pkts, g_mic_zero_pkts, g_mic_miss_pkts,
+        g_mic_err_pkts, g_mic_last_status, g_mic_last_len, g_mic_raw_peak_l,
+        g_mic_raw_peak_r, g_mic_decim_peak, g_mic_downmixer.mode(),
+        ((UsbAudioCapSetupInfo >> 3) & 7u) | ((DWORD)g_capture_relatch_count << 8),
+        g_hid_rx_count, g_hid_last_report);
+  }
+  if (InterlockedCompareExchange(&g_mic_diag_on_test_stop, 0, 1) == 1 &&
+      g_bridge_started && g_capture_supported && g_mic_test_diag_count < 8) {
+    ++g_mic_test_diag_count;
+    DiagnosticsMicDiag(
+        g_mic_cb_count, g_mic_ok_pkts, g_mic_zero_pkts, g_mic_miss_pkts,
+        g_mic_err_pkts, g_mic_last_status, g_mic_last_len, g_mic_raw_peak_l,
+        g_mic_raw_peak_r, g_mic_decim_peak, g_mic_downmixer.mode(),
+        ((UsbAudioCapSetupInfo >> 3) & 7u) | ((DWORD)g_capture_relatch_count << 8),
+        g_hid_rx_count, g_hid_last_report);
   }
   LONG available = g_pcm_write - g_pcm_read;
   if (!g_bridge_started) {
@@ -3159,6 +3202,7 @@ BOOL AudioStartMicrophoneTest() {
 VOID AudioStopMicrophoneTest() {
   InterlockedExchange(&g_mic_test_command, 2);
   InterlockedExchange(&g_mic_test_heartbeat, 0);
+  InterlockedExchange(&g_mic_diag_on_test_stop, 1);
 }
 
 VOID AudioKeepMicrophoneTestAlive() {
