@@ -40,6 +40,19 @@ inline bool ShouldResetBootPort(unsigned saved_unrec_mask,
   return true;
 }
 
+// Classifies whether an attached pool node looks like a USB hub candidate
+// during boot recovery (since UsbdGetDeviceDescriptor ignores node pointers).
+inline bool IsExternalHubNodeCandidate(bool same_as_active_audio,
+                                       bool has_driver,
+                                       bool has_if_desc,
+                                       unsigned char if_class,
+                                       bool has_unrec_mask) {
+  if (same_as_active_audio) return false;
+  if (has_unrec_mask) return true;
+  if (has_if_desc) return if_class == 0x09u;
+  return has_driver;
+}
+
 // Decides whether an OHCI root port hosting a downstream USB Hub (class 0x09,
 // e.g. a controller charging dock) should be reset at boot recovery without
 // disturbing mass-storage drives or an already-claimed USB Audio DAC on that hub.

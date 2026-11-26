@@ -61,8 +61,10 @@ inline bool ShouldWriteInitialFeatureVolume(bool have_min,
                                             bool have_cur,
                                             uint16_t raw_cur,
                                             uint16_t target_cur) {
+  (void)have_cur;
+  (void)raw_cur;
+  (void)target_cur;
   if (have_min && raw_min == raw_max) return false;
-  if (have_cur && raw_cur == target_cur) return false;
   return true;
 }
 

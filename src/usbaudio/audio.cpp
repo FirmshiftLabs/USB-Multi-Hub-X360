@@ -297,7 +297,7 @@ static bool g_capture_first_flow = false;
 static DWORD g_capture_warmup_started = 0;
 static bool g_mic_watch_sampled = false;
 static DWORD g_mic_watch_baseline = 0;
-static bool g_capture_relatch_done = false;
+static BYTE g_capture_relatch_count = 0;
 static DWORD g_mic_cb_count = 0;
 static DWORD g_mic_ok_pkts = 0;
 static DWORD g_mic_zero_pkts = 0;
@@ -596,7 +596,7 @@ static void ResetDeviceState() {
   g_capture_warmup_started = 0;
   g_mic_watch_sampled = false;
   g_mic_watch_baseline = 0;
-  g_capture_relatch_done = false;
+  g_capture_relatch_count = 0;
   g_capture_supported = false;
   g_mic_decimator.Reset();
   g_mic_downmixer.Reset();
@@ -2030,11 +2030,6 @@ static void IssueNextHwControlOrContinue() {
 static void CompleteHwControl(LONG status, DWORD received) {
   const WORD index = ((WORD)g_hw_active_unit << 8) | g_hw_active_control_if;
   if (g_setup_stage == kHwMuteCur) {
-    if (status == 0 && received == 1 && g_control_data[0] == 0 &&
-        !g_has_xinput_interface) {
-      IssueNextHwControlOrContinue();
-      return;
-    }
     g_control_data[0] = 0;
     QueueControl(0x21, 0x01 /* SET_CUR */,
                  (WORD)(0x0100u | g_hw_active_channel), index, 1,
@@ -2222,7 +2217,7 @@ static void SetupTick() {
          g_setup_stage == kCaptureFallbackInactive)
             ? 5u
             : 2u;
-    if (g_setup_stage == kCaptureRelatchInactive) settle_ms = 12u;
+    if (g_setup_stage == kCaptureRelatchInactive) settle_ms = 20u;
 #if USB_AUDIO360_TEST_STAGE == 0
     if (status == 0) {
       const bool cap_needs_rate = uac::ActionAfterActive(
@@ -2968,12 +2963,20 @@ VOID AudioTick(const AudioHostApi* api) {
     if (!g_mic_watch_sampled && elapsed >= 60) {
       g_mic_watch_sampled = true;
       g_mic_watch_baseline = g_mic_ok_pkts;
-    } else if (g_mic_watch_sampled && !g_capture_relatch_done &&
+    } else if (g_mic_watch_sampled && g_capture_relatch_count == 0 &&
                elapsed >= 160 && !g_control_pending &&
                g_setup_stage == kFinished) {
-      g_capture_relatch_done = true;
+      g_capture_relatch_count = 1;
       if (g_mic_ok_pkts == g_mic_watch_baseline) {
         UsbAudioCapSetupInfo |= 0x08u;
+        QueueControl(1, 11, 0, g_capture_format.interface_number, 0, 0,
+                     kCaptureRelatchInactive);
+      }
+    } else if (g_capture_relatch_count == 1 && elapsed >= 1200 &&
+               !g_control_pending && g_setup_stage == kFinished) {
+      g_capture_relatch_count = 2;
+      if (g_mic_ok_pkts == 0) {
+        UsbAudioCapSetupInfo |= 0x20u;
         QueueControl(1, 11, 0, g_capture_format.interface_number, 0, 0,
                      kCaptureRelatchInactive);
       }
@@ -2988,13 +2991,13 @@ VOID AudioTick(const AudioHostApi* api) {
     else NamesDone(1);
   }
   if (g_bridge_started && g_capture_supported && !g_mic_diag_logged &&
-      (LONG)(GetTickCount() - g_mic_diag_since) >= 2000) {
+      (LONG)(GetTickCount() - g_mic_diag_since) >= 2200) {
     g_mic_diag_logged = true;
     DiagnosticsMicDiag(g_mic_cb_count, g_mic_ok_pkts, g_mic_zero_pkts,
                        g_mic_miss_pkts, g_mic_err_pkts, g_mic_last_status,
                        g_mic_last_len, g_mic_raw_peak_l, g_mic_raw_peak_r,
                        g_mic_decim_peak, g_mic_downmixer.mode(),
-                       (UsbAudioCapSetupInfo >> 3) & 3u, g_hid_rx_count,
+                       (UsbAudioCapSetupInfo >> 3) & 7u, g_hid_rx_count,
                        g_hid_last_report);
   }
   LONG available = g_pcm_write - g_pcm_read;
@@ -3034,7 +3037,7 @@ VOID AudioDeviceRemoved() {
                        g_mic_miss_pkts, g_mic_err_pkts, g_mic_last_status,
                        g_mic_last_len, g_mic_raw_peak_l, g_mic_raw_peak_r,
                        g_mic_decim_peak, g_mic_downmixer.mode(),
-                       (UsbAudioCapSetupInfo >> 3) & 3u, g_hid_rx_count,
+                       (UsbAudioCapSetupInfo >> 3) & 7u, g_hid_rx_count,
                        g_hid_last_report);
   }
   DiagnosticsDisconnected();

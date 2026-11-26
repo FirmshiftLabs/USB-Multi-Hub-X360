@@ -684,6 +684,20 @@ int main(void) {
     assert(!usb_boot::ShouldResetBootHubPort(0x02u, 1, false, false, false, true, true));
     assert(!usb_boot::ShouldResetBootHubPort(0x00u, 1, false, false, false, false, false));
 
+    // Descriptor-independent hub node classification (since UsbdGetDeviceDescriptor ignores node):
+    // Claimed device-level hub (driver!=NULL, ifd==NULL) -> hub candidate;
+    // Unclaimed composite node (driver==NULL, ifd==NULL, no unrec) -> NOT a hub candidate;
+    // Mass Storage (0x08) and claimed XInput (0xFF) -> NOT a hub candidate;
+    // Interface-level hub (0x09) or direct unrecognized child mask -> hub candidate;
+    // Active audio -> NEVER a hub candidate.
+    assert(usb_boot::IsExternalHubNodeCandidate(false, true, false, 0x00u, false));
+    assert(!usb_boot::IsExternalHubNodeCandidate(false, false, false, 0x00u, false));
+    assert(!usb_boot::IsExternalHubNodeCandidate(false, true, true, 0x08u, false));
+    assert(!usb_boot::IsExternalHubNodeCandidate(false, true, true, 0xFFu, false));
+    assert(usb_boot::IsExternalHubNodeCandidate(false, true, true, 0x09u, false));
+    assert(usb_boot::IsExternalHubNodeCandidate(false, false, false, 0x00u, true));
+    assert(!usb_boot::IsExternalHubNodeCandidate(true, true, false, 0x00u, true));
+
     // Pre-programming capture rate applies only to multi-rate UAC1 capture endpoints.
     assert(uac::ShouldPreProgramCaptureRate(1, true, false));
     assert(!uac::ShouldPreProgramCaptureRate(1, true, true));
@@ -755,11 +769,12 @@ int main(void) {
     assert(g7_has_xinput);
     assert(g7_hid_count == 1 && g7_hids[0].interface_number == 1);
 
-    // Feature Unit fixed-gain & matching-CUR skipping
+    // Feature Unit fixed-gain skipping vs warm-reboot variable-gain SET_CUR
     assert(!uac::ShouldWriteInitialFeatureVolume(true, 0x0000u, 0x0000u, true, 0x0000u, 0x0000u));
     assert(uac::ShouldWriteInitialFeatureVolume(true, 0xBA00u, 0x0500u, true, 0xEC00u, 0x0000u));
+    assert(uac::ShouldWriteInitialFeatureVolume(true, 0xBA00u, 0x0500u, true, 0x0000u, 0x0000u));
     assert(uac::ShouldWriteInitialFeatureVolume(true, 0x0000u, 0x0064u, true, 0x0032u, 0x0064u));
-    assert(!uac::ShouldWriteInitialFeatureVolume(true, 0x0000u, 0x0064u, true, 0x0064u, 0x0064u));
+    assert(uac::ShouldWriteInitialFeatureVolume(true, 0x0000u, 0x0064u, true, 0x0064u, 0x0064u));
   }
 
   // 19. Multi-endpoint CleanupLifecycle (up to 5 endpoints) & Ownership (12 keys)
