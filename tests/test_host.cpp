@@ -698,6 +698,16 @@ int main(void) {
     assert(usb_boot::IsExternalHubNodeCandidate(false, false, false, 0x00u, true));
     assert(!usb_boot::IsExternalHubNodeCandidate(true, true, false, 0x00u, true));
 
+    // Hub downstream child candidate detection:
+    // - Unclaimed composite child (has_if_desc == false) -> true
+    // - Unclaimed FF/5D child -> true
+    // - Claimed child, active audio child, or non-XInput single-interface child -> false
+    assert(usb_boot::IsUnclaimedHubChildCandidate(false, false, false, 0x00u, 0x00u));
+    assert(usb_boot::IsUnclaimedHubChildCandidate(false, false, true, 0xFFu, 0x5Du));
+    assert(!usb_boot::IsUnclaimedHubChildCandidate(true, false, false, 0x00u, 0x00u));
+    assert(!usb_boot::IsUnclaimedHubChildCandidate(false, true, true, 0x01u, 0x02u));
+    assert(!usb_boot::IsUnclaimedHubChildCandidate(false, false, true, 0x08u, 0x06u));
+
     // Pre-programming capture rate applies only to multi-rate UAC1 capture endpoints.
     assert(uac::ShouldPreProgramCaptureRate(1, true, false));
     assert(!uac::ShouldPreProgramCaptureRate(1, true, true));

@@ -53,6 +53,19 @@ inline bool IsExternalHubNodeCandidate(bool same_as_active_audio,
   return has_driver;
 }
 
+// Decides whether a downstream child node attached to an external USB Hub
+// should trigger a root-hub port reset (unclaimed composite node cifd==NULL,
+// or unclaimed XInput FF/5D node).
+inline bool IsUnclaimedHubChildCandidate(bool has_driver,
+                                         bool same_as_active_audio,
+                                         bool has_if_desc,
+                                         unsigned char if_class,
+                                         unsigned char if_subclass) {
+  if (has_driver || same_as_active_audio) return false;
+  if (!has_if_desc) return true;
+  return if_class == 0xFFu && if_subclass == 0x5Du;
+}
+
 // Decides whether an OHCI root port hosting a downstream USB Hub (class 0x09,
 // e.g. a controller charging dock) should be reset at boot recovery without
 // disturbing mass-storage drives or an already-claimed USB Audio DAC on that hub.
