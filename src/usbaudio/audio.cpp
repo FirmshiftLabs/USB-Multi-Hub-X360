@@ -241,6 +241,7 @@ static volatile LONG g_device_info_removed = 0;
 static usb_mic::Decimator48To16 g_mic_decimator;
 static usb_mic::StereoToMonoDownmixer g_mic_downmixer;
 static bool g_capture_supported = false;
+static DWORD g_capture_rate_hz = 48000u;
 static uac::ClockSetup g_clock;
 static uac::ClockRequest g_clock_request;
 static volatile LONG g_control_done = 0;
@@ -412,6 +413,10 @@ static bool EnsureDmaStorage() {
   g_dma->sample_rate[1] = 0xBB;
   g_dma->sample_rate[2] = 0x00;
   FlushDmaRange(g_dma->sample_rate, 3);
+  g_dma->sample_rate[8] = 0x80;
+  g_dma->sample_rate[9] = 0xBB;
+  g_dma->sample_rate[10] = 0x00;
+  FlushDmaRange(&g_dma->sample_rate[8], 3);
   FlushDmaRange(&g_dma->unmuted_pad[0], 1);
   return true;
 }
@@ -432,6 +437,7 @@ static bool EnsureDmaStorage() {
 #define g_name_descriptor (g_dma->name_descriptor)
 #define g_hid_packet (g_dma->hid_packet)
 #define g_sample_rate (g_dma->sample_rate)
+#define g_capture_sample_rate (&g_dma->sample_rate[8])
 #define g_unmuted (g_dma->unmuted_pad[0])
 #define g_mec_client (g_dma->mec_client)
 #define g_render_frame (g_dma->render_frame)
@@ -556,6 +562,11 @@ static void ResetDeviceState() {
   g_sample_rate[1] = 0xbb;
   g_sample_rate[2] = 0;
   FlushDmaRange(g_sample_rate, 3);
+  g_capture_rate_hz = 48000u;
+  g_capture_sample_rate[0] = 0x80;
+  g_capture_sample_rate[1] = 0xbb;
+  g_capture_sample_rate[2] = 0;
+  FlushDmaRange(g_capture_sample_rate, 3);
   g_unmuted = 0;
   FlushDmaRange(&g_unmuted, 1);
   g_read_feature_id = 0;
@@ -941,6 +952,12 @@ static bool SelectProfile(DWORD received) {
       formats[capture_selected].version == 1) {
     g_capture_format = formats[capture_selected];
     g_capture_supported = true;
+    g_capture_rate_hz = uac::PreferredUac1CaptureRate(g_capture_format);
+    if (!g_capture_rate_hz) g_capture_rate_hz = 48000u;
+    g_capture_sample_rate[0] = (BYTE)(g_capture_rate_hz & 0xFFu);
+    g_capture_sample_rate[1] = (BYTE)((g_capture_rate_hz >> 8) & 0xFFu);
+    g_capture_sample_rate[2] = (BYTE)((g_capture_rate_hz >> 16) & 0xFFu);
+    FlushDmaRange(g_capture_sample_rate, 3);
   }
   {
     const uac::Format& f = formats[selected];
@@ -1305,15 +1322,24 @@ static LONG __cdecl MicrophoneComplete(DWORD transfer, DWORD* statuses,
       }
       g_mic_downmixer.Downmix(source, frames, g_mic_mono[slot]);
     }
-    size_t produced = g_mic_decimator.Convert(
-        g_mic_mono[slot], frames, g_mic_converted[slot],
-        sizeof(g_mic_converted[slot]) / sizeof(g_mic_converted[slot][0]));
-    for (size_t i = 0; i < produced; ++i) {
-      LONG sv = g_mic_converted[slot][i];
-      DWORD mv = (DWORD)(sv < 0 ? -sv : sv);
-      if (mv > g_mic_decim_peak) g_mic_decim_peak = mv;
+    if (g_capture_rate_hz == 16000u) {
+      for (unsigned i = 0; i < frames; ++i) {
+        LONG sv = g_mic_mono[slot][i];
+        DWORD mv = (DWORD)(sv < 0 ? -sv : sv);
+        if (mv > g_mic_decim_peak) g_mic_decim_peak = mv;
+      }
+      PushMicrophoneSamples(g_mic_mono[slot], frames);
+    } else {
+      size_t produced = g_mic_decimator.Convert(
+          g_mic_mono[slot], frames, g_mic_converted[slot],
+          sizeof(g_mic_converted[slot]) / sizeof(g_mic_converted[slot][0]));
+      for (size_t i = 0; i < produced; ++i) {
+        LONG sv = g_mic_converted[slot][i];
+        DWORD mv = (DWORD)(sv < 0 ? -sv : sv);
+        if (mv > g_mic_decim_peak) g_mic_decim_peak = mv;
+      }
+      PushMicrophoneSamples(g_mic_converted[slot], (unsigned)produced);
     }
-    PushMicrophoneSamples(g_mic_converted[slot], (unsigned)produced);
     batch_had_audio = true;
   }
 
@@ -1929,9 +1955,9 @@ static void StartCaptureOrFinish() {
 static void StartCapturePreRateOrActive() {
   if (uac::ShouldPreProgramCaptureRate(
           g_capture_format.version, g_capture_format.endpoint_rate_control,
-          g_capture_format.fixed_48000)) {
+          uac::IsFixedUac1CaptureRate(g_capture_format))) {
     QueueControl(0x22, 1, 0x0100, g_capture_format.data.address, 3,
-                 g_sample_rate, kCapturePreRate);
+                 g_capture_sample_rate, kCapturePreRate);
   } else {
     ActivateCaptureInterface();
   }
@@ -2232,7 +2258,8 @@ static void SetupTick() {
     if (status == 0) {
       const bool cap_needs_rate = uac::ActionAfterActive(
           g_capture_format.version, g_capture_format.endpoint_rate_control,
-          g_capture_format.fixed_48000, g_capture_rate_programmed) ==
+          uac::IsFixedUac1CaptureRate(g_capture_format),
+          g_capture_rate_programmed) ==
           uac::kProgramEndpointRate;
       const bool play_needs_rate = uac::ActionAfterActive(
           g_profile.audio_class_version, g_format.endpoint_rate_control,
@@ -2328,7 +2355,8 @@ static void SetupTick() {
         }
 #endif
         if (uac::AllowRateBeforeInterfaceFallback(
-                g_capture_format.version, g_capture_format.fixed_48000,
+                g_capture_format.version,
+                uac::IsFixedUac1CaptureRate(g_capture_format),
                 g_capture_rate_fallback)) {
           g_capture_rate_fallback = true;
           UsbAudioCapSetupInfo |= 2u;
@@ -2490,12 +2518,12 @@ static void SetupTick() {
       case kCaptureActive:
         if (uac::ActionAfterActive(g_capture_format.version,
                                    g_capture_format.endpoint_rate_control,
-                                   g_capture_format.fixed_48000,
+                                   uac::IsFixedUac1CaptureRate(g_capture_format),
                                    g_capture_rate_programmed) ==
             uac::kProgramEndpointRate)
           QueueControl(0x22, 1, 0x0100,
                        g_capture_format.data.address, 3,
-                       g_sample_rate, kCaptureRate);
+                       g_capture_sample_rate, kCaptureRate);
 #if USB_AUDIO360_TEST_STAGE == 0
         else if (g_capture_first_flow)
           BeginCaptureWarmup();
@@ -2511,7 +2539,7 @@ static void SetupTick() {
         break;
       case kCaptureFallbackInactive:
         QueueControl(0x22, 1, 0x0100, g_capture_format.data.address, 3,
-                     g_sample_rate, kCaptureFallbackRate);
+                     g_capture_sample_rate, kCaptureFallbackRate);
         break;
       case kCaptureFallbackRate:
         g_capture_rate_programmed = true;
@@ -2520,7 +2548,7 @@ static void SetupTick() {
       case kCaptureRate:
         g_capture_rate_programmed = true;
 #if USB_AUDIO360_TEST_STAGE == 0
-        UsbAudioCapRateRead = 48000u;
+        UsbAudioCapRateRead = g_capture_rate_hz;
         if (g_capture_first_flow)
           BeginCaptureWarmup();
         else
@@ -2537,9 +2565,9 @@ static void SetupTick() {
       case kCaptureRelatchActive:
         if (g_capture_format.version == 1 &&
             g_capture_format.endpoint_rate_control &&
-            !g_capture_format.fixed_48000) {
+            !uac::IsFixedUac1CaptureRate(g_capture_format)) {
           QueueControl(0x22, 1, 0x0100, g_capture_format.data.address, 3,
-                       g_sample_rate, kCaptureRelatchRate);
+                       g_capture_sample_rate, kCaptureRelatchRate);
         } else {
           g_setup_stage = kFinished;
         }

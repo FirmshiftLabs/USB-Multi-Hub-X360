@@ -832,6 +832,20 @@ static bool TryResetTier1CachedConfig(DWORD pass, DWORD unrec_entries) {
   return true;
 }
 
+static bool HasSavedUnrecExternalHubAnyController() {
+  if (!g_get_root_hub_device_node) return false;
+  for (DWORD controller = 0; controller < 4; ++controller) {
+    BYTE* hcd = ((BYTE**)kUsbHcdTable)[controller];
+    DeviceHandle* root = g_get_root_hub_device_node(controller);
+    BYTE* pool = hcd ? *(BYTE**)(hcd + 0x40) : 0;
+    if (hcd && (hcd[0x96] & 2) && root && InNodePool(pool, root) &&
+        PoolHasSavedUnrecExternalHub(pool, root)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Tier 2: Ask Usbd on its DPC to re-offer all ports parked in K_UNRECOGNIZED.
 // Mass0: USB drives and native claimed controllers are absent from that table.
 static bool TryResetTier2UnrecognizedList(DWORD pass) {
@@ -841,6 +855,7 @@ static bool TryResetTier2UnrecognizedList(DWORD pass) {
     return false;
   }
 
+  const bool had_ext_hub = HasSavedUnrecExternalHubAnyController();
   HubBootUsbLock();
   LONG dispatch_status = -1;
   LONG signal_state = 0;
@@ -859,10 +874,17 @@ static bool TryResetTier2UnrecognizedList(DWORD pass) {
         if (signal_state) break;
         Sleep(50);
       }
-      if (signal_state && !g_playback_handle) WaitForPlaybackAttach(600u);
+      if (signal_state && !g_playback_handle) {
+        WaitForPlaybackAttach(had_ext_hub ? 1800u : 600u);
+      }
     }
   }
   HubBootUsbUnlock();
+  if (signal_state && g_playback_handle && had_ext_hub) {
+    for (DWORD waited = 0; waited < 1000u && !HubIsUnloading(); waited += 50u) {
+      Sleep(50);
+    }
+  }
 
   const DWORD detail = dispatch_status >= 0
       ? (signal_state ? 1u : 0u)

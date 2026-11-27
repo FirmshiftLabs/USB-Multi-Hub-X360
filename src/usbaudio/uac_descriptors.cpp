@@ -138,14 +138,21 @@ bool Candidate(const Byte* b, size_t total, size_t begin, size_t end,
         f->channels = p[4]; f->sample_bytes = p[5]; f->valid_bits = p[6];
         f->rate_48000_known = true;
         if (!p[7]) {
-          if (p[0] < 14 || Read24(p + 8) > Read24(p + 11)) return false;
-          f->supports_48000 = Read24(p + 8) <= 48000 && Read24(p + 11) >= 48000;
+          const unsigned lo_hz = Read24(p + 8);
+          const unsigned hi_hz = Read24(p + 11);
+          if (p[0] < 14 || lo_hz > hi_hz) return false;
+          f->supports_48000 = lo_hz <= 48000u && hi_hz >= 48000u;
+          f->supports_16000 = lo_hz <= 16000u && hi_hz >= 16000u;
         } else {
           if (p[0] < 8u + 3u * p[7]) return false;
           for (unsigned i = 0; i < p[7]; ++i) {
-            if (Read24(p + 8 + i * 3) == 48000) {
+            const unsigned hz = Read24(p + 8 + i * 3);
+            if (hz == 48000u) {
               f->supports_48000 = true;
               if (p[7] == 1) f->fixed_48000 = true;
+            } else if (hz == 16000u) {
+              f->supports_16000 = true;
+              if (p[7] == 1) f->fixed_16000 = true;
             }
           }
         }

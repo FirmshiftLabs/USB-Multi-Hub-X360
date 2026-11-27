@@ -40,6 +40,8 @@ struct Format {
   bool rate_48000_known;  // UAC2 deliberately leaves rate discovery to controls.
   bool supports_48000;
   bool fixed_48000;
+  bool supports_16000;
+  bool fixed_16000;
   bool endpoint_layout_supported;
   bool topology_valid;
 };
@@ -109,6 +111,16 @@ inline uint16_t SelectInitialCaptureHardwareVolume(uint16_t raw_max) {
   if ((int16_t)raw_max <= 0x00FF) return raw_max;
   if ((int16_t)raw_max >= 0x0600) return 0x0600u;
   return 0x0000u;
+}
+
+inline unsigned PreferredUac1CaptureRate(const Format& f) {
+  if (f.supports_48000) return 48000u;
+  if (f.supports_16000) return 16000u;
+  return 0u;
+}
+
+inline bool IsFixedUac1CaptureRate(const Format& f) {
+  return f.supports_48000 ? f.fixed_48000 : f.fixed_16000;
 }
 
 // available is the actual received byte count, NOT the allocation size.
