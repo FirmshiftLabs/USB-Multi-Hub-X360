@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   test-and-build-xex:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout repository
@@ -22,38 +22,32 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y curl xz-utils git gcc g++ cmake ninja-build python3 libxml2
+          sudo apt-get install -y --no-install-recommends \
+            curl xz-utils git gcc g++ cmake ninja-build python3 \
+            ca-certificates libxml2 libzstd1 zlib1g
 
-      - name: Setup OpenXeChain + patched SynthXEX
+      - name: Setup OpenXeChain + SynthXEX
         run: |
-          mkdir -p /opt/openxechain /tmp/synthxex-build
-          curl -fL "https://github.com/OpenXeChain/OpenXeChain/releases/download/2025-10-12-b8b8cd4/openxechain-x360-toolchain.tar.xz" -o /tmp/oxc.tar.xz
+          set -euo pipefail
+          sudo mkdir -p /opt/openxechain
+          mkdir -p /tmp/synthxex-build
+          curl -fL "https://github.com/PedroMarioaBros/OpenXeChain-X360-Builder/releases/download/openxechain-x360-toolchain-v1/openxechain-x360-toolchain.tar.xz" -o /tmp/oxc.tar.xz
+          echo "c71a1a4586a2eb1741c632b164ad74e90532cdb7bf0851774544998b35312d37  /tmp/oxc.tar.xz" | sha256sum -c -
           sudo tar -xJf /tmp/oxc.tar.xz --strip-components=1 -C /opt/openxechain
+          rm -f /tmp/oxc.tar.xz
           if [ ! -e /usr/lib/x86_64-linux-gnu/libxml2.so.2 ] && ls /usr/lib/x86_64-linux-gnu/libxml2.so.* >/dev/null 2>&1; then
             TARGET_XML="$(ls /usr/lib/x86_64-linux-gnu/libxml2.so.* | head -n1)"
             sudo ln -sf "$TARGET_XML" /usr/lib/x86_64-linux-gnu/libxml2.so.2
           fi
-          git clone --depth 1 https://github.com/OpenXeChain/SynthXEX.git /tmp/synthxex-build/src
-          python3 - << 'PY'
-          from pathlib import Path
-          root = Path("/tmp/synthxex-build/src")
-          ds = root / "src/common/datastorage.h"
-          ds.write_text(ds.read_text().replace("bool nofakes;", "bool nofakes;\n\tbool isSystemDll;"))
-          oh = root / "src/setdata/optheaders.h"
-          oh.write_text(oh.read_text().replace("bool nofakes;", "bool nofakes;\nbool isSystemDll;"))
-          main_c = root / "src/main.c"
-          txt = main_c.read_text()
-          txt = txt.replace("printf(\"\\t-n", "printf(\"\\t-t [type]      title|sysdll (default title)\\n\");\n\tprintf(\"\\t-n")
-          txt = txt.replace("case 'n':", "case 't':\n\t\t\t\t\t\tif (i + 1 < argc && strcmp(argv[++i], \"sysdll\") == 0) info.isSystemDll = true;\n\t\t\t\t\t\tbreak;\n\t\t\t\t\tcase 'n':")
-          main_c.write_text(txt)
-          opt_c = root / "src/setdata/optheaders.c"
-          oc = opt_c.read_text()
-          oc = oc.replace("info->moduleFlags = 0;", "info->moduleFlags = info->isSystemDll ? 0x0000000A : 0;")
-          opt_c.write_text(oc)
-          PY
-          cmake -S /tmp/synthxex-build/src -B /tmp/synthxex-build/out -DCMAKE_BUILD_TYPE=Release
-          cmake --build /tmp/synthxex-build/out -j"$(nproc)"
-          sudo cp /tmp/synthxex-build/out/synthxex /opt/openxechain/bin/synthxex-patched || sudo cp /tmp/synthxex-build/out/bin/synthxex /opt/openxechain/bin/synthxex-patched
+          if /opt/openxechain/bin/synthxex --help 2>&1 | grep -q sysdll; then
+            echo "SynthXEX already supports -t sysdll natively."
+          else
+            git clone --depth 1 https://github.com/OpenXeChain/SynthXEX.git /tmp/synthxex-build/src
+            cmake -S /tmp/synthxex-build/src -B /tmp/synthxex-build/out -DCMAKE_BUILD_TYPE=Release
+            cmake --build /tmp/synthxex-build/out -j"$(nproc)"
+            sudo cp /tmp/synthxex-build/out/synthxex /opt/openxechain/bin/synthxex-patched || \
+              sudo cp /tmp/synthxex-build/out/bin/synthxex /opt/openxechain/bin/synthxex-patched
+          fi
 
       - name: Run host C++ unit tests
         run: |
@@ -65,6 +59,7 @@ jobs:
         run: |
           chmod +x build.sh
           OXC=/opt/openxechain bash build.sh
+          (cd dist && sha256sum USB_MULTI_HUB_X360.xex > USB_MULTI_HUB_X360.sha256)
 
       - name: Upload XEX build artifact
         uses: actions/upload-artifact@v4
@@ -72,6 +67,7 @@ jobs:
           name: USB_MULTI_HUB_X360
           path: |
             dist/USB_MULTI_HUB_X360.xex
+            dist/USB_MULTI_HUB_X360.sha256
             config/usb_multi_hub.ini
             scripts/get-firmware.cmd
             LICENSE
@@ -79,9 +75,30 @@ jobs:
 
       - name: Publish Release Asset on tag
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-github-release@v2
-        with:
-          files: |
-            dist/USB_MULTI_HUB_X360.xex
-            config/usb_multi_hub.ini
-            scripts/get-firmware.cmd
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum --check USB_MULTI_HUB_X360.sha256)
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" \
+              dist/USB_MULTI_HUB_X360.xex \
+              dist/USB_MULTI_HUB_X360.sha256 \
+              config/usb_multi_hub.ini \
+              scripts/get-firmware.cmd \
+              LICENSE \
+              CREDITS.md \
+              --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              dist/USB_MULTI_HUB_X360.xex \
+              dist/USB_MULTI_HUB_X360.sha256 \
+              config/usb_multi_hub.ini \
+              scripts/get-firmware.cmd \
+              LICENSE \
+              CREDITS.md \
+              --verify-tag \
+              --generate-notes \
+              --title "$GITHUB_REF_NAME"
+          fi
