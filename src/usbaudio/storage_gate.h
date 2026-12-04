@@ -24,6 +24,21 @@ bool StorageIsGuideOpen();
 void StoragePanelEnter();
 void StoragePanelLeave();
 bool StorageIsPanelOpen();
-// True while either lifetime is alive; used to keep the diagnostics log handle
-// open across a Guide session.
+// True while either lifetime is alive; blocks all plugin disk I/O while the
+// Guide or Settings UI is active.
 bool StorageIsUiActive();
+
+struct StorageUiDeferState {
+  DWORD active_since;
+  DWORD last_active_tick;
+  bool active_latched;
+  bool ever_active;
+};
+
+static const DWORD kStorageUiQuietWindowMs = 500u;
+static const DWORD kStorageUiStuckTimeoutMs = 600000u;
+
+// Returns true if disk I/O should be deferred at `now`. Sets *out_forced_stuck = true
+// on the ticks where `ui_active` has been continuously stuck >= 600000 ms.
+bool StorageShouldDeferForUi(StorageUiDeferState* state, bool ui_active,
+                             DWORD now, bool* out_forced_stuck);

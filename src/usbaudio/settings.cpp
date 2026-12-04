@@ -2,6 +2,7 @@
 #include "settings.h"
 #include "audio.h"
 #include "diagnostics.h"
+#include "hub_config.h"
 #include "hub_coordinator.h"
 #include "storage_gate.h"
 #include <string.h>
@@ -117,9 +118,9 @@ static bool Save() {
     ok = SetEndOfFile(g_ini) != FALSE;
     truncate_ms = GetTickCount() - started;
   }
-  // A failed write leaves the handle in an unknown state; reopen next time.
-  if (!ok) CloseIni();
-  else g_last_size = size;
+  if (ok) FlushFileBuffers(g_ini);
+  CloseIni();
+  g_last_size = ok ? size : (size_t)-1;
   DiagnosticsStorage("save-io", write_ms, truncate_ms);
   return ok;
 }
@@ -173,12 +174,19 @@ static void UpdateName() {
 }
 }
 
-VOID SettingsInitialize() {
-  InitializeCriticalSection(&g_lock);
-  // Reuse the resolved module-directory alias, never a title-relative path.
+static void RefreshSettingsPaths() {
   if (DiagnosticsSettingsPath(g_path, sizeof(g_path))) {
     hub_snprintf(g_backup, sizeof(g_backup), "%s.bak", g_path);
   }
+}
+
+VOID SettingsInitialize() {
+  InitializeCriticalSection(&g_lock);
+  // Reuse the resolved module-directory alias, never a title-relative path.
+  RefreshSettingsPaths();
+}
+BOOL SettingsIsBootLoadDone(void) {
+  return InterlockedCompareExchange(&g_ready, 0, 0) != 0 ? TRUE : FALSE;
 }
 LONG SettingsGet(audio_settings::Field field) {
   LONG index = InterlockedCompareExchange(&g_active, 0, 0);
@@ -232,17 +240,25 @@ VOID SettingsSelectDevice(WORD vendor, WORD product) {
   LeaveCriticalSection(&g_lock);
 }
 extern "C" DWORD ua_settings_worker(void*) {
+  while (!HubIsUnloading() && !HubIsBootStorageSettled()) {
+    Sleep(200);
+  }
+  if (HubIsUnloading()) return 0;
+  HubEnsureConfigLoadedFromDisk();
+  DiagnosticsEnsureLogPathReady();
+  RefreshSettingsPaths();
   bool writable = false;
   if (g_path[0]) {
     StorageLock();
     bool loaded = Load(&writable);
-    // Open the write handle at boot while no Guide is on screen so the first
-    // in-Guide save never pays for CreateFile on slow storage.
-    if (loaded && writable) OpenIni();
     StorageUnlock();
     if (loaded) g_table = g_snapshot;
   }
+  bool first_path_load_done = (g_path[0] != '\0');
+  const DWORD boot_cfg_count = (DWORD)g_table.count;
   InterlockedExchange(&g_ready, 1);
+  DiagnosticsBootStage("cfg_done", writable ? 1u : 0u, boot_cfg_count);
+  DiagnosticsFlushBootNow();
   if (InterlockedCompareExchange(&g_pending_device, 0, 0) == 1) {
     unsigned key = (unsigned)InterlockedCompareExchange(&g_pending_key, 0, 0);
     EnterCriticalSection(&g_lock);
@@ -255,52 +271,50 @@ extern "C" DWORD ua_settings_worker(void*) {
   DWORD changed = GetTickCount(), attempted = changed - 10000u;
   DWORD retry = 10000;
   DWORD last_load = changed;
-  DWORD ui_quiet = GetTickCount();
-  LONG guide_seen = StorageIsGuideOpen() ? 1 : 0;
-  DWORD panel_since = 0;
-  bool defer_logged = false;
+  StorageUiDeferState ui_defer = {};
+  bool forced_logged = false;
   while (!HubIsUnloading()) {
     Sleep(500);
     if (HubIsUnloading()) break;
-    if (!writable && g_path[0] && GetTickCount() - last_load >= 30000u) {
-      bool can_write = false;
-      StorageLock();
-      bool loaded = Load(&can_write);
-      if (loaded && can_write && MergeLoaded()) {
-        writable = true;
-        OpenIni();
+    if (!writable) {
+      if (g_path[0] == '\0') {
+        char latest[MAX_PATH];
+        StorageLock();
+        if (DiagnosticsSettingsPath(latest, sizeof(latest)) && latest[0]) {
+          strcpy(g_path, latest);
+          hub_snprintf(g_backup, sizeof(g_backup), "%s.bak", g_path);
+          first_path_load_done = false;
+        }
+        StorageUnlock();
       }
-      StorageUnlock();
-      last_load = GetTickCount();
+      if (g_path[0] &&
+          (!first_path_load_done || GetTickCount() - last_load >= 30000u)) {
+        first_path_load_done = true;
+        bool can_write = false;
+        StorageLock();
+        bool loaded = Load(&can_write);
+        if (loaded && can_write && MergeLoaded()) {
+          writable = true;
+        }
+        StorageUnlock();
+        last_load = GetTickCount();
+      }
     }
     UpdateName();
     LONG generation = InterlockedCompareExchange(&g_generation, 0, 0);
     DWORD now = GetTickCount();
     if (generation != observed) { observed = generation; changed = now; }
-    if (!writable || generation == saved) { defer_logged = false; continue; }
-    const LONG guide_now = StorageIsGuideOpen() ? 1 : 0;
-    if (guide_now != guide_seen) {
-      guide_seen = guide_now;
-      if (guide_now) ui_quiet = now;
+    bool forced_stuck = false;
+    const bool ui_deferred =
+        StorageShouldDeferForUi(&ui_defer, StorageIsUiActive(), now, &forced_stuck);
+    if (!forced_stuck) forced_logged = false;
+    if (!writable || generation == saved) continue;
+    if (ui_deferred) continue;
+    if (forced_stuck && !forced_logged) {
+      DiagnosticsStorage("settings-forced", ui_defer.active_since, now);
+      forced_logged = true;
     }
-    const bool panel = StorageIsPanelOpen();
-    if (panel) {
-      if (!panel_since) panel_since = now;
-      ui_quiet = now;
-    } else {
-      panel_since = 0;
-    }
-    const bool panel_stuck = panel && panel_since && now - panel_since >= 600000u;
-    if (!panel_stuck && now - ui_quiet < 500u) {
-      if (!defer_logged && SaveDue(now, changed, attempted, retry)) {
-        DiagnosticsStorage("settings-defer", (DWORD)generation, (DWORD)saved);
-        defer_logged = true;
-      }
-      continue;
-    }
-    if (panel_stuck) DiagnosticsStorage("settings-forced", panel_since, now);
     if (!SaveDue(now, changed, attempted, retry)) continue;
-    defer_logged = false;
     EnterCriticalSection(&g_lock);
     LONG snapshot_generation = InterlockedCompareExchange(&g_generation, 0, 0);
     g_snapshot.count = g_table.count;

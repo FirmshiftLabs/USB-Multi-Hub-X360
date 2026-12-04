@@ -6,6 +6,7 @@
 #include "diagnostics.h"
 #include "downmix_51.h"
 #include "xbox_usb_transport.h"
+#include "cleanup_lifecycle.h"
 #include "isoch_result.h"
 #include "stream_test_budget.h"
 #include "feedback_pacer.h"
@@ -55,6 +56,8 @@ extern "C" volatile DWORD UsbAudioHwVolumeApplied = 0;
 extern "C" volatile DWORD UsbAudioCapHwVolSet = 0;
 extern "C" volatile DWORD UsbAudioCapHwVolMax = 0;
 extern "C" volatile DWORD UsbAudioCapHwVolCur = 0;
+extern "C" volatile DWORD UsbAudioCapHwVolMin = 0;
+extern "C" volatile DWORD UsbAudioCapHwVolInit = 0;
 extern "C" volatile DWORD UsbAudioCapHwVolErr = 0;
 extern "C" volatile DWORD UsbAudioCapSetupInfo = 0;
 extern "C" volatile DWORD UsbAudioCapOpenStatus = 0;
@@ -222,8 +225,7 @@ static volatile LONG g_mic_healthy = 0;
 static volatile LONG g_mic_write = 0;
 static volatile LONG g_mic_read = 0;
 static volatile LONG g_mic_busy[kMicRingDepth];
-static DWORD g_removed_at = 0;
-static DWORD g_rearm_last_attempt = 0;
+static usb_transport::RearmSchedule g_rearm_schedule = {0u, 0u, 0u, false};
 static volatile LONG g_isoch_slot_busy[kIsochRingDepth];
 static volatile LONG g_pcm_write = 0;
 static volatile LONG g_pcm_read = 0;
@@ -314,8 +316,6 @@ static DWORD g_mic_raw_peak_r = 0;
 static DWORD g_mic_decim_peak = 0;
 static DWORD g_mic_diag_since = 0;
 static bool g_mic_diag_logged = false;
-static LONG g_mic_diag_on_test_stop = 0;
-static BYTE g_mic_test_diag_count = 0;
 static SetupStage g_setup_stage = kHeader;
 static DWORD g_endpoint_phase_time = 0;
 static int g_endpoint_phase = 0;
@@ -599,6 +599,8 @@ static void ResetDeviceState() {
   UsbAudioCapHwVolSet = 0;
   UsbAudioCapHwVolMax = 0;
   UsbAudioCapHwVolCur = 0;
+  UsbAudioCapHwVolMin = 0;
+  UsbAudioCapHwVolInit = 0;
   UsbAudioCapHwVolErr = 0;
   UsbAudioCapSetupInfo = 0;
   UsbAudioCapOpenStatus = 0;
@@ -631,8 +633,6 @@ static void ResetDeviceState() {
   g_mic_decim_peak = 0;
   g_mic_diag_since = 0;
   g_mic_diag_logged = false;
-  InterlockedExchange(&g_mic_diag_on_test_stop, 0);
-  g_mic_test_diag_count = 0;
   g_setup_stage = kHeader;
   g_endpoint_phase = 0;
   g_endpoint_phase_time = 0;
@@ -683,7 +683,7 @@ static void ResetDeviceState() {
   g_debug_controls = false;
 #endif
   InterlockedExchange(&g_pcm_read, g_pcm_write);
-  g_rearm_last_attempt = 0;
+  g_rearm_schedule.Reset(0u);
   InterlockedExchange(&g_rearm_pending, 0);
   InterlockedExchange(&g_started, 0);
 }
@@ -1007,6 +1007,8 @@ static bool SelectProfile(DWORD received) {
     UsbAudioCapHwVolSet = 0;
     UsbAudioCapHwVolMax = 0;
     UsbAudioCapHwVolCur = 0;
+    UsbAudioCapHwVolMin = 0;
+    UsbAudioCapHwVolInit = 0;
     UsbAudioCapHwVolErr = 0;
     uac::PlaybackFeatureUnit hw_fus[uac::kMaxPlaybackFeatureUnits];
     unsigned hw_fu_count = uac::FindPlaybackFeatureUnits(
@@ -2135,11 +2137,14 @@ static void CompleteHwControl(LONG status, DWORD received) {
       return;
     }
     WORD target_cur = g_hw_active_is_capture
-        ? uac::SelectInitialCaptureHardwareVolume(raw_max)
+        ? uac::SelectInitialCaptureHardwareVolumeRange(
+              g_hw_have_min, g_hw_raw_min, raw_max, g_hw_have_cur, g_hw_raw_cur)
         : uac::SelectInitialHardwareVolume(raw_max);
     if (g_hw_active_is_capture) {
       UsbAudioCapHwVolMax = raw_max;
       UsbAudioCapHwVolCur = target_cur;
+      UsbAudioCapHwVolMin = g_hw_have_min ? (DWORD)g_hw_raw_min : 0xFFFFu;
+      UsbAudioCapHwVolInit = g_hw_have_cur ? (DWORD)g_hw_raw_cur : 0xFFFFu;
     } else {
       UsbAudioActivationDiagnostic[14] = raw_max;
       UsbAudioHwVolumeApplied = target_cur;
@@ -2971,16 +2976,21 @@ VOID AudioTick(const AudioHostApi* api) {
   if (!api || !EnsureDmaStorage()) return;
   if (g_rearm_pending) {
     DWORD now = GetTickCount();
-    DWORD elapsed = now - g_removed_at;
-    if (elapsed < kRemovalSettleMs) return;
-    if (elapsed >= kRearmDeadlineMs) {
+    usb_transport::RearmAction act = g_rearm_schedule.Poll(
+        now, kRemovalSettleMs, kRearmRetryMs, kRearmDeadlineMs);
+    if (act == usb_transport::kRearmWait) return;
+    if (act == usb_transport::kRearmDeadlineExpired) {
       UsbAudioDiagnostic[60] = 0xe201;  // Drain/re-arm deadline; fail closed.
       InterlockedExchange(&g_rearm_pending, 0);
       return;
     }
-    if (now - g_rearm_last_attempt < kRearmRetryMs) return;
-    g_rearm_last_attempt = now;
-    if (!UsbTransportRearm()) return;
+    if (!UsbTransportRearm()) {
+      if ((DWORD)(now - g_rearm_schedule.first_attempt_at) >= kRearmDeadlineMs) {
+        UsbAudioDiagnostic[60] = 0xe201;
+        InterlockedExchange(&g_rearm_pending, 0);
+      }
+      return;
+    }
     ResetDeviceState();
   }
   if (api->playback_handle != g_last_handle) {
@@ -3061,16 +3071,6 @@ VOID AudioTick(const AudioHostApi* api) {
         ((UsbAudioCapSetupInfo >> 3) & 7u) | ((DWORD)g_capture_relatch_count << 8),
         g_hid_rx_count, g_hid_last_report);
   }
-  if (InterlockedCompareExchange(&g_mic_diag_on_test_stop, 0, 1) == 1 &&
-      g_bridge_started && g_capture_supported && g_mic_test_diag_count < 8) {
-    ++g_mic_test_diag_count;
-    DiagnosticsMicDiag(
-        g_mic_cb_count, g_mic_ok_pkts, g_mic_zero_pkts, g_mic_miss_pkts,
-        g_mic_err_pkts, g_mic_last_status, g_mic_last_len, g_mic_raw_peak_l,
-        g_mic_raw_peak_r, g_mic_decim_peak, g_mic_downmixer.mode(),
-        ((UsbAudioCapSetupInfo >> 3) & 7u) | ((DWORD)g_capture_relatch_count << 8),
-        g_hid_rx_count, g_hid_last_report);
-  }
   LONG available = g_pcm_write - g_pcm_read;
   if (!g_bridge_started) {
     if (available < kPcmTargetFrames) return;
@@ -3099,8 +3099,7 @@ VOID AudioDeviceRemoved() {
   InterlockedExchange(&g_notification_shown, 0);
   InterlockedExchange(&g_bridge_started, 0);
   InterlockedExchange(&g_pcm_read, g_pcm_write);
-  g_removed_at = GetTickCount();
-  g_rearm_last_attempt = g_removed_at;
+  g_rearm_schedule.Reset(GetTickCount());
   InterlockedExchange(&g_rearm_pending, 1);
   if (g_mic_cb_count > 0) {
     g_mic_diag_logged = true;
@@ -3230,7 +3229,6 @@ BOOL AudioStartMicrophoneTest() {
 VOID AudioStopMicrophoneTest() {
   InterlockedExchange(&g_mic_test_command, 2);
   InterlockedExchange(&g_mic_test_heartbeat, 0);
-  InterlockedExchange(&g_mic_diag_on_test_stop, 1);
 }
 
 VOID AudioKeepMicrophoneTestAlive() {

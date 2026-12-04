@@ -19,6 +19,7 @@ if(BUILD_HOST_TESTS)
   add_executable(hub_host_tests
     tests/test_host.cpp
     src/hub_config.cpp
+    src/hub_coordinator.cpp
     src/unified_hooks.c
     src/compat/xtl_compat.cpp
     src/compat/softfp_ppc.c

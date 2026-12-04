@@ -36,7 +36,8 @@ struct UsbAudioDeviceObservation {
 
 // Producers only copy into a bounded in-memory queue. DiagnosticsTick performs
 // all filesystem and formatting work from the low-priority notification thread.
-void DiagnosticsInitialize(HANDLE module, WORD kernel_build);
+void DiagnosticsInitialize(HANDLE primary_ldr, HANDLE fallback_ldr,
+                           WORD kernel_build);
 void DiagnosticsObserveDevice(const UsbAudioDeviceObservation& observation);
 void DiagnosticsConfiguration(const BYTE* descriptor, DWORD length);
 void DiagnosticsSelected(const AudioProfile& profile,
@@ -54,6 +55,8 @@ void DiagnosticsMicDiag(DWORD cb_count, DWORD ok_pkts, DWORD zero_pkts,
 void DiagnosticsDisconnected();
 void DiagnosticsBootScan(DWORD pass, DWORD tier, DWORD unrec_entries,
                          DWORD detail, DWORD attached);
+void DiagnosticsBootStage(const char* tag, DWORD a, DWORD b);
+void DiagnosticsFlushBootNow(void);
 void DiagnosticsGuideUi(DWORD stage, DWORD status);
 // Low-volume Guide UI trace. The notification thread keeps draining this queue
 // even if the Guide thread later stalls, so the last entry shows how far the UI
@@ -67,4 +70,5 @@ void DiagnosticsStorage(const char* tag, DWORD a, DWORD b);
 // survives even when the log itself was blocked.
 void DiagnosticsWorkerGap(DWORD gap_ms);
 void DiagnosticsTick();
+void DiagnosticsEnsureLogPathReady();
 bool DiagnosticsSettingsPath(char* output, DWORD capacity);

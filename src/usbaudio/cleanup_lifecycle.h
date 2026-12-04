@@ -61,6 +61,49 @@ class CleanupLifecycle {
   bool finalized_;
 };
 
+enum RearmAction {
+  kRearmWait = 0,
+  kRearmTryNow = 1,
+  kRearmDeadlineExpired = 2,
+};
+
+// Re-arm deadline starts on the first post-settle attempt rather than
+// device-removal time so boot-settle waits cannot prematurely expire re-arm.
+struct RearmSchedule {
+  unsigned int removed_at;
+  unsigned int first_attempt_at;
+  unsigned int last_attempt_at;
+  bool attempted;
+
+  void Reset(unsigned int removed_tick = 0u) {
+    removed_at = removed_tick;
+    first_attempt_at = 0u;
+    last_attempt_at = 0u;
+    attempted = false;
+  }
+
+  RearmAction Poll(unsigned int now,
+                   unsigned int settle_ms,
+                   unsigned int retry_ms,
+                   unsigned int deadline_ms) {
+    if ((unsigned int)(now - removed_at) < settle_ms) return kRearmWait;
+    if (!attempted) {
+      attempted = true;
+      first_attempt_at = now;
+      last_attempt_at = now;
+      return kRearmTryNow;
+    }
+    if ((unsigned int)(now - first_attempt_at) >= deadline_ms) {
+      return kRearmDeadlineExpired;
+    }
+    if ((unsigned int)(now - last_attempt_at) < retry_ms) {
+      return kRearmWait;
+    }
+    last_attempt_at = now;
+    return kRearmTryNow;
+  }
+};
+
 }  // namespace usb_transport
 
 #endif  // USB_AUDIO360_CLEANUP_LIFECYCLE_H_

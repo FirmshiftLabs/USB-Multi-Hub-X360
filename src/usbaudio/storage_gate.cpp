@@ -62,3 +62,28 @@ bool StorageIsPanelOpen() {
 }
 
 bool StorageIsUiActive() { return StorageIsGuideOpen() || StorageIsPanelOpen(); }
+
+bool StorageShouldDeferForUi(StorageUiDeferState* state, bool ui_active,
+                             DWORD now, bool* out_forced_stuck) {
+  if (out_forced_stuck) *out_forced_stuck = false;
+  if (!state) return ui_active;
+  if (ui_active) {
+    if (!state->active_latched) {
+      state->active_latched = true;
+      state->active_since = now;
+    }
+    state->last_active_tick = now;
+    state->ever_active = true;
+    if ((DWORD)(now - state->active_since) >= kStorageUiStuckTimeoutMs) {
+      if (out_forced_stuck) *out_forced_stuck = true;
+      return false;
+    }
+    return true;
+  }
+  state->active_latched = false;
+  if (state->ever_active &&
+      (DWORD)(now - state->last_active_tick) < kStorageUiQuietWindowMs) {
+    return true;
+  }
+  return false;
+}

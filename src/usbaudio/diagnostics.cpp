@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "diagnostics.h"
+#include "diagnostics_path.h"
 
+#include "hub_config.h"
+#include "hub_coordinator.h"
 #include "playback_profile.h"
 #include "capture_profile.h"
 #include "storage_gate.h"
@@ -14,6 +17,8 @@ extern "C" volatile DWORD UsbAudioHwVolumeApplied;
 extern "C" volatile DWORD UsbAudioCapHwVolSet;
 extern "C" volatile DWORD UsbAudioCapHwVolMax;
 extern "C" volatile DWORD UsbAudioCapHwVolCur;
+extern "C" volatile DWORD UsbAudioCapHwVolMin;
+extern "C" volatile DWORD UsbAudioCapHwVolInit;
 extern "C" volatile DWORD UsbAudioCapHwVolErr;
 extern "C" volatile DWORD UsbAudioCapSetupInfo;
 extern "C" volatile DWORD UsbAudioCapOpenStatus;
@@ -24,7 +29,7 @@ namespace {
 
 const DWORD kDiagnosticSchema = 1;
 const DWORD kMaximumLogBytes = 256 * 1024;
-const unsigned kEventSlots = 16;
+const unsigned kEventSlots = 32;
 const unsigned kValueCount = 20;
 const unsigned kPayloadBytes = 0x400;
 // Format one batch into a static buffer and write in a single WriteFile call,
@@ -45,6 +50,7 @@ enum EventType {
   kEventStorage = 11,
   kEventWorkerGap = 12,
   kEventMicDiag = 13,
+  kEventBootStage = 14,
 };
 
 struct Event {
@@ -92,27 +98,31 @@ static volatile LONG g_dropped = 0;
 static char g_log_path[MAX_PATH];
 static char g_old_log_path[MAX_PATH];
 static char g_write_buffer[kWriteBufferBytes];
-// Kept open while Guide UI is active so scene transitions avoid create/close
-// traffic on the volume; closed after each batch outside the Guide.
+// Closed at the end of every batch; DiagnosticsTick never opens or holds a file
+// handle while Guide or Settings UI is active.
 static HANDLE g_log_file = INVALID_HANDLE_VALUE;
 static bool g_initialized = false;
 static bool g_module_path_resolved = false;
-static const char kFallbackLogPath[] = "\\Device\\Mass0\\Plugins\\usb_audio360.log";
-static const char kDiagnosticDrive[] = "UsbAudio360:";
-static const char kDiagnosticLink[] = "\\System??\\UsbAudio360:";
+static char g_raw_module_path[MAX_PATH];
+static char g_confirmed_log_path[MAX_PATH];
+static char g_diag_raw[MAX_PATH];
+static bool g_has_raw_module_path = false;
+static volatile LONG g_log_path_ready = 0;
+static volatile LONG g_writable_path_confirmed = 0;
+static DWORD g_diag_ldr = 0;
+static DWORD g_diag_buf = 0;
+static DWORD g_diag_wlen = 0;
+static DWORD g_diag_src = 4;
+static DWORD g_first_open_status = 0;
+static bool g_first_open_recorded = false;
+static bool g_path_diag_written = false;
+static StorageUiDeferState g_ui_defer_state = {};
+static const char kFallbackUsbLogPath[] = "Usb:\\Plugins\\usb_audio360.log";
+static const char kFallbackHddLogPath[] = "Hdd:\\Plugins\\usb_audio360.log";
 
-struct DevicePathAlias {
-  const char* device;
-  const char* drive;
-};
-
-static const DevicePathAlias kDevicePathAliases[] = {
-  {"\\Device\\Mass0", "Usb:"},
-  {"\\Device\\Harddisk0\\Partition1", "Hdd:"},
-  {"\\Device\\BuiltInMuSfc", "OnBoardMU:"},
-  {"\\Device\\Mu0", "MemUnit0:"},
-  {"\\Device\\Mu1", "MemUnit1:"},
-};
+static const char* DefaultFallbackLogPath() {
+  return HubHasInternalHdd() ? kFallbackHddLogPath : kFallbackUsbLogPath;
+}
 
 struct LoaderEntryPrefix {
   BYTE reserved[0x24];
@@ -271,7 +281,8 @@ static void WriteEvent(TextBuffer& out, const Event& event) {
   switch (event.type) {
     case kEventStartup:
       out.Append(
-          "\n=== USB Multi-Hub (USB Audio) diagnostics schema=%lu kernel=%lu tick=%lu ===\n",
+          "\n=== USB-Multi-Hub-X360 " HUB_VERSION_STRING
+          " (USB Audio) diagnostics schema=%lu kernel=%lu tick=%lu ===\n",
           v[0], v[1], event.tick);
       break;
     case kEventDevice:
@@ -309,9 +320,10 @@ static void WriteEvent(TextBuffer& out, const Event& event) {
       out.Append(
           "tick=%lu event=streaming hw_vol_set=%lu hw_vol_max=0x%04lx hw_vol_cur=0x%04lx hw_vol_err=0x%08lx "
           "cap_vol_set=%lu cap_vol_max=0x%04lx cap_vol_cur=0x%04lx cap_vol_err=0x%08lx "
-          "uac1_fb=%lu cap_sup=%lu cap_fb=%lu cap_setup_err=0x%08lx cap_open_st=0x%08lx cap_rate=%lu hid_init=0x%lx cap_pre_ok=%lu\n",
+          "uac1_fb=%lu cap_sup=%lu cap_fb=%lu cap_setup_err=0x%08lx cap_open_st=0x%08lx cap_rate=%lu hid_init=0x%lx cap_pre_ok=%lu "
+          "cap_vol_min=0x%04lx cap_vol_init=0x%04lx\n",
           event.tick, v[0], v[1], v[3], v[2], v[4], v[5], v[6], v[7],
-          v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]);
+          v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15], v[16], v[17]);
       break;
     case kEventMicDiag:
       out.Append(
@@ -345,95 +357,169 @@ static void WriteEvent(TextBuffer& out, const Event& event) {
     case kEventWorkerGap:
       out.Append("tick=%lu event=worker-gap gap_ms=%lu\n", event.tick, v[0]);
       break;
+    case kEventBootStage:
+      out.Append("tick=%lu event=boot_stage tag=%s a=%lu b=%lu\n",
+                 event.tick, (const char*)event.payload, v[0], v[1]);
+      break;
   }
 }
 
 }  // namespace
 
-void DiagnosticsInitialize(HANDLE module, WORD kernel_build) {
+static void AppendPathDiag(TextBuffer& out) {
+  out.Append(
+      "tick=%lu event=path_diag has_hdd=%lu ldr=0x%08lx buf=0x%08lx "
+      "wlen=%lu src=%lu resolved=%lu first_st=0x%08lx raw=%s log=%s\n",
+      GetTickCount(),
+      (DWORD)(HubHasInternalHdd() ? 1u : 0u),
+      g_diag_ldr,
+      g_diag_buf,
+      g_diag_wlen,
+      g_diag_src,
+      (DWORD)(g_module_path_resolved ? 1u : 0u),
+      g_first_open_status,
+      g_diag_raw[0] ? g_diag_raw : "none",
+      g_log_path);
+}
+
+static bool TryExtractLdrPath(HANDLE handle, char* out_path, size_t cap,
+                              DWORD* out_ldr, DWORD* out_buf,
+                              DWORD* out_wlen, char* diag_raw,
+                              size_t diag_cap) {
+  if (!handle || (((uintptr_t)handle & 3u) != 0u)) return false;
+  const LoaderEntryPrefix* entry = (const LoaderEntryPrefix*)handle;
+  *out_ldr = (DWORD)(uintptr_t)handle;
+  *out_buf = (DWORD)(uintptr_t)entry->full_name.Buffer;
+  *out_wlen = (DWORD)(entry->full_name.Length / 2u);
+  if (!entry->full_name.Buffer ||
+      (((uintptr_t)entry->full_name.Buffer & 1u) != 0u)) {
+    return false;
+  }
+  if (!DiagnosticsExtractUtf16Path((const uint16_t*)entry->full_name.Buffer,
+                                   (size_t)entry->full_name.Length,
+                                   out_path, cap)) {
+    return false;
+  }
+  if (diag_raw && diag_cap > 0 && diag_raw[0] == '\0') {
+    size_t len = strlen(out_path);
+    if (len >= diag_cap) len = diag_cap - 1;
+    memcpy(diag_raw, out_path, len);
+    diag_raw[len] = '\0';
+  }
+  return DiagnosticsIsAbsoluteKernelOrDrivePath(out_path);
+}
+
+static bool ResolveLogPathFromModuleOrDir(const char* raw, bool has_filename) {
+  char resolved[MAX_PATH];
+  memset(resolved, 0, sizeof(resolved));
+  if (!DiagnosticsFormatLogPath(raw, has_filename, resolved, sizeof(resolved)))
+    return false;
+  if (!SetLogPath(resolved)) return false;
+  g_module_path_resolved = true;
+  return true;
+}
+
+void DiagnosticsInitialize(HANDLE primary_ldr, HANDLE fallback_ldr,
+                           WORD kernel_build) {
+  CloseLog();
+  memset(&g_ui_defer_state, 0, sizeof(g_ui_defer_state));
   memset(g_slots, 0, sizeof(g_slots));
-  SetLogPath(kFallbackLogPath);
+  memset(g_raw_module_path, 0, sizeof(g_raw_module_path));
+  memset(g_confirmed_log_path, 0, sizeof(g_confirmed_log_path));
+  memset(g_diag_raw, 0, sizeof(g_diag_raw));
+  g_has_raw_module_path = false;
+  InterlockedExchange(&g_log_path_ready, 0);
+  InterlockedExchange(&g_writable_path_confirmed, 0);
+  g_diag_ldr = 0;
+  g_diag_buf = 0;
+  g_diag_wlen = 0;
+  g_diag_src = 4;
+  g_first_open_status = 0;
+  g_first_open_recorded = false;
+  g_path_diag_written = false;
+  SetLogPath(DefaultFallbackLogPath());
   g_initialized = true;
-  const LoaderEntryPrefix* entry = (const LoaderEntryPrefix*)module;
-  if (entry && entry->full_name.Buffer && entry->full_name.Length &&
-      !(entry->full_name.Length & 1) &&
-      entry->full_name.Length <=
-          (sizeof(g_log_path) - 1) * sizeof(WCHAR)) {
-    char loaded_path[MAX_PATH];
-    memset(loaded_path, 0, sizeof(loaded_path));
-    DWORD length = entry->full_name.Length / sizeof(WCHAR);
-    bool ascii = true;
-    for (DWORD index = 0; index < length; ++index) {
-      WCHAR value = entry->full_name.Buffer[index];
-      if (value > 0x7f) {
-        ascii = false;
-        break;
-      }
-      loaded_path[index] = (char)value;
-    }
-    if (ascii) {
-      loaded_path[length] = 0;
-      const char* source = loaded_path;
-      const char* prefix = 0;
-      char device_root[MAX_PATH];
-      memset(device_root, 0, sizeof(device_root));
-      for (unsigned index = 0;
-           index < sizeof(kDevicePathAliases) / sizeof(kDevicePathAliases[0]);
-           ++index) {
-        size_t device_length = strlen(kDevicePathAliases[index].device);
-        if (strncmp(loaded_path, kDevicePathAliases[index].device,
-                    device_length) == 0 &&
-            (loaded_path[device_length] == '\\' ||
-             loaded_path[device_length] == '/' ||
-             loaded_path[device_length] == 0)) {
-          if (device_length + 2 <= sizeof(device_root)) {
-            memcpy(device_root, loaded_path, device_length);
-            device_root[device_length] = '\\';
-            ANSI_STRING link;
-            ANSI_STRING device;
-            RtlInitAnsiString(&link, kDiagnosticLink);
-            RtlInitAnsiString(&device, device_root);
-            ObCreateSymbolicLink(&link, &device);
-            prefix = kDiagnosticDrive;
-          } else {
-            prefix = kDevicePathAliases[index].drive;
-          }
-          source = loaded_path + device_length;
-          break;
-        }
-      }
-      char resolved[MAX_PATH];
-      memset(resolved, 0, sizeof(resolved));
-      size_t prefix_length = prefix ? strlen(prefix) : 0;
-      if (prefix_length + strlen(source) + 1 <= sizeof(resolved)) {
-        if (prefix) strcpy(resolved, prefix);
-        strcat(resolved, source);
-        char* separator = 0;
-        for (char* cursor = resolved; *cursor; ++cursor)
-          if (*cursor == '\\' || *cursor == '/') separator = cursor;
-        const char log_name[] = "usb_audio360.log";
-        if (separator) {
-          separator[1] = 0;
-          if (strlen(resolved) + sizeof(log_name) <= sizeof(resolved)) {
-            strcat(resolved, log_name);
-            SetLogPath(resolved);
-            g_module_path_resolved = true;
-          }
-        }
-      }
+  g_module_path_resolved = false;
+
+  // Zero file I/O in DllMain: cache raw LDR path only.
+  bool extracted = TryExtractLdrPath(
+      primary_ldr, g_raw_module_path, sizeof(g_raw_module_path),
+      &g_diag_ldr, &g_diag_buf, &g_diag_wlen,
+      g_diag_raw, sizeof(g_diag_raw));
+  if (extracted) {
+    g_has_raw_module_path = true;
+    g_diag_src = 1;
+  } else if (fallback_ldr && fallback_ldr != primary_ldr) {
+    DWORD fb_ldr = 0;
+    DWORD fb_buf = 0;
+    DWORD fb_wlen = 0;
+    char fb_path[MAX_PATH];
+    memset(fb_path, 0, sizeof(fb_path));
+    bool fb_ok = TryExtractLdrPath(
+        fallback_ldr, fb_path, sizeof(fb_path),
+        &fb_ldr, &fb_buf, &fb_wlen,
+        g_diag_raw, sizeof(g_diag_raw));
+    if (fb_ok) {
+      strcpy(g_raw_module_path, fb_path);
+      g_has_raw_module_path = true;
+      g_diag_ldr = fb_ldr;
+      g_diag_buf = fb_buf;
+      g_diag_wlen = fb_wlen;
+      g_diag_src = 2;
+    } else if (g_diag_ldr == 0 && fb_ldr != 0) {
+      g_diag_ldr = fb_ldr;
+      g_diag_buf = fb_buf;
+      g_diag_wlen = fb_wlen;
     }
   }
   DWORD values[2] = {kDiagnosticSchema, kernel_build};
   Queue(kEventStartup, values, 2, 0, 0);
 }
 
+void DiagnosticsEnsureLogPathReady() {
+  if (!g_initialized || !HubIsBootStorageSettled()) return;
+  if (InterlockedCompareExchange(&g_log_path_ready, 1, 0) != 0) {
+    while (InterlockedCompareExchange(&g_log_path_ready, 0, 0) == 1) {
+      Sleep(1);
+    }
+    return;
+  }
+
+  bool resolved = false;
+  if (g_has_raw_module_path) {
+    resolved = ResolveLogPathFromModuleOrDir(g_raw_module_path, true);
+  }
+  if (!resolved) {
+    const char* hub_dir = HubGetPluginDirNt();
+    if (hub_dir && hub_dir[0]) {
+      resolved = ResolveLogPathFromModuleOrDir(hub_dir, false);
+      if (resolved) {
+        g_diag_src = 3;
+        if (g_diag_raw[0] == '\0') {
+          size_t len = strlen(hub_dir);
+          if (len >= sizeof(g_diag_raw)) len = sizeof(g_diag_raw) - 1;
+          memcpy(g_diag_raw, hub_dir, len);
+          g_diag_raw[len] = '\0';
+        }
+      }
+    }
+  }
+  if (resolved) {
+    strcpy(g_confirmed_log_path, g_log_path);
+  } else {
+    g_diag_src = 4;
+  }
+  InterlockedExchange(&g_log_path_ready, 2);
+}
+
 bool DiagnosticsSettingsPath(char* output, DWORD capacity) {
-  if (!output || !g_module_path_resolved) return false;
-  size_t length = strlen(g_log_path);
-  if (length < 4 || length + 5 > capacity) return false;
-  memcpy(output, g_log_path, length + 1);
-  strcpy(output + length - 4, ".ini");
-  return true;
+  const bool confirmed =
+      InterlockedCompareExchange(&g_writable_path_confirmed, 0, 0) != 0;
+  const bool path_ready = g_module_path_resolved || confirmed;
+  const char* base_log =
+      (confirmed && g_confirmed_log_path[0] != '\0') ? g_confirmed_log_path
+                                                     : g_log_path;
+  return DiagnosticsDeriveSettingsPath(base_log, path_ready, output, capacity);
 }
 
 void DiagnosticsObserveDevice(const UsbAudioDeviceObservation& o) {
@@ -476,7 +562,7 @@ void DiagnosticsFailure(DWORD error, DWORD stage, DWORD request,
 }
 
 void DiagnosticsStreaming() {
-  DWORD values[16] = {
+  DWORD values[18] = {
     UsbAudioActivationDiagnostic[13],
     UsbAudioActivationDiagnostic[14],
     UsbAudioActivationDiagnostic[12],
@@ -493,8 +579,10 @@ void DiagnosticsStreaming() {
     UsbAudioCapRateRead,
     UsbAudioHidInitInfo,
     UsbAudioCapSetupInfo >> 16,
+    UsbAudioCapHwVolMin,
+    UsbAudioCapHwVolInit,
   };
-  Queue(kEventStreaming, values, 16, 0, 0);
+  Queue(kEventStreaming, values, 18, 0, 0);
 }
 
 void DiagnosticsMicDiag(DWORD cb_count, DWORD ok_pkts, DWORD zero_pkts,
@@ -515,6 +603,12 @@ void DiagnosticsBootScan(DWORD pass, DWORD tier, DWORD unrec_entries,
                          DWORD detail, DWORD attached) {
   DWORD values[5] = {pass, tier, unrec_entries, detail, attached};
   Queue(kEventBootScan, values, 5, 0, 0);
+}
+
+void DiagnosticsBootStage(const char* tag, DWORD a, DWORD b) {
+  if (!tag) return;
+  DWORD values[2] = {a, b};
+  Queue(kEventBootStage, values, 2, tag, (DWORD)strlen(tag) + 1);
 }
 
 void DiagnosticsGuideUi(DWORD stage, DWORD status) {
@@ -539,27 +633,77 @@ void DiagnosticsWorkerGap(DWORD gap_ms) {
   Queue(kEventWorkerGap, values, 1, 0, 0);
 }
 
-void DiagnosticsTick() {
-  if (!g_initialized) return;
-  bool pending = g_dropped != 0;
-  for (unsigned index = 0; !pending && index < kEventSlots; ++index)
-    pending = g_slots[index].state == 1;
-  if (!pending) return;
+static bool HasPendingEvents() {
+  if (g_dropped != 0) return true;
+  for (unsigned index = 0; index < kEventSlots; ++index) {
+    if (g_slots[index].state == 1) return true;
+  }
+  return false;
+}
 
-  // Never block behind the settings save: the notification thread also feeds
-  // audio notifications and Guide UI installation.
-  if (!StorageTryLock()) return;
+static void FlushPendingUnderLock(bool try_lock_only) {
+  if (try_lock_only) {
+    if (!HasPendingEvents()) return;
+    // Never block behind the settings save: the notification thread also feeds
+    // audio notifications and Guide UI installation.
+    if (!StorageTryLock()) return;
+  } else {
+    StorageLock();
+    if (HubIsUnloading() || StorageIsUiActive() || !HasPendingEvents()) {
+      CloseLog();
+      StorageUnlock();
+      return;
+    }
+  }
   DWORD started = GetTickCount();
   RotateIfNeeded();
   HANDLE file = OpenAppend();
-  if (file == INVALID_HANDLE_VALUE && strcmp(g_log_path, kFallbackLogPath) != 0) {
-    SetLogPath(kFallbackLogPath);
-    RotateIfNeeded();
-    file = OpenAppend();
+  if (file == INVALID_HANDLE_VALUE) {
+    if (!g_first_open_recorded) {
+      g_first_open_status = HubGetLastNtStatus();
+      g_first_open_recorded = true;
+    }
+    static const char* const kLogFallbacks[] = {
+      "Usb:\\Plugins\\usb_audio360.log",
+      "\\System??\\Usb:\\Plugins\\usb_audio360.log",
+      "\\Device\\Mass0\\Plugins\\usb_audio360.log",
+      "\\Device\\Mass1\\Plugins\\usb_audio360.log",
+      "\\Device\\Mass2\\Plugins\\usb_audio360.log",
+      "\\Device\\Mass3\\Plugins\\usb_audio360.log",
+      "Usb:\\usb_audio360.log",
+      "\\System??\\Usb:\\usb_audio360.log",
+      "\\Device\\Mass0\\usb_audio360.log",
+      "\\Device\\Mass1\\usb_audio360.log",
+      "\\Device\\Mass2\\usb_audio360.log",
+      "\\Device\\Mass3\\usb_audio360.log",
+      "Hdd:\\Plugins\\usb_audio360.log",
+      "Hdd:\\usb_audio360.log",
+    };
+    const size_t fb_count = sizeof(kLogFallbacks) / sizeof(kLogFallbacks[0]);
+    for (size_t i = 0; i < fb_count && file == INVALID_HANDLE_VALUE; ++i) {
+      if (!HubHasInternalHdd() && strncmp(kLogFallbacks[i], "Hdd:", 4) == 0) {
+        continue;
+      }
+      if (strcmp(g_log_path, kLogFallbacks[i]) != 0) {
+        SetLogPath(kLogFallbacks[i]);
+        RotateIfNeeded();
+        file = OpenAppend();
+        if (file != INVALID_HANDLE_VALUE) {
+          g_diag_src = 4;
+        }
+      }
+    }
+  } else if (!g_first_open_recorded) {
+    g_first_open_status = 0u;
+    g_first_open_recorded = true;
   }
   if (file == INVALID_HANDLE_VALUE) {
     StorageUnlock();
     return;
+  }
+  if (DiagnosticsIsAbsoluteKernelOrDrivePath(g_log_path)) {
+    strcpy(g_confirmed_log_path, g_log_path);
+    InterlockedExchange(&g_writable_path_confirmed, 1);
   }
 
   TextBuffer out(g_write_buffer, sizeof(g_write_buffer));
@@ -569,11 +713,18 @@ void DiagnosticsTick() {
                GetTickCount(), dropped);
   unsigned consumed[kEventSlots];
   unsigned consumed_count = 0;
+  const bool emit_path_diag_this_flush = !g_path_diag_written;
+  bool path_diag_emitted = false;
   for (unsigned index = 0; index < kEventSlots; ++index) {
     Slot& slot = g_slots[index];
     if (InterlockedCompareExchange(&slot.state, -2, 1) != 1) continue;
     size_t before = out.length;
     WriteEvent(out, slot.event);
+    if (emit_path_diag_this_flush && !path_diag_emitted &&
+        slot.event.type == kEventStartup && !out.overflow) {
+      AppendPathDiag(out);
+      if (!out.overflow) path_diag_emitted = true;
+    }
     if (out.overflow) {
       // Leave the slot pending so the next tick writes it cleanly instead of
       // truncating an event mid-line.
@@ -584,23 +735,56 @@ void DiagnosticsTick() {
     }
     consumed[consumed_count++] = index;
   }
+  if (emit_path_diag_this_flush && !path_diag_emitted && !out.overflow) {
+    size_t before = out.length;
+    AppendPathDiag(out);
+    if (out.overflow) {
+      out.length = before;
+      out.overflow = false;
+    } else {
+      path_diag_emitted = true;
+    }
+  }
   DWORD written = 0;
   bool wrote = true;
   if (out.length) {
-    SetFilePointer(file, 0, NULL, FILE_END);
     wrote = WriteFile(file, g_write_buffer, (DWORD)out.length, &written, NULL) != FALSE;
   }
   if (wrote) {
+    if (path_diag_emitted) g_path_diag_written = true;
     for (unsigned i = 0; i < consumed_count; ++i)
       InterlockedExchange(&g_slots[consumed[i]].state, 0);
   } else {
     for (unsigned i = 0; i < consumed_count; ++i)
       InterlockedExchange(&g_slots[consumed[i]].state, 1);
-    CloseLog();
   }
-  if (!StorageIsUiActive()) CloseLog();
+  CloseLog();
   StorageUnlock();
   DWORD elapsed = GetTickCount() - started;
   if (elapsed >= 1000u || !wrote)
     DiagnosticsStorage("log-write", elapsed, wrote ? written : 0xffffffffu);
+}
+
+void DiagnosticsFlushBootNow(void) {
+  if (!g_initialized || !HubIsBootStorageSettled() || StorageIsUiActive() ||
+      HubIsUnloading()) {
+    return;
+  }
+  DiagnosticsEnsureLogPathReady();
+  FlushPendingUnderLock(false);
+}
+
+void DiagnosticsTick() {
+  if (!g_initialized || !HubIsBootStorageSettled()) return;
+  DiagnosticsEnsureLogPathReady();
+  const DWORD ui_now = GetTickCount();
+  if (StorageShouldDeferForUi(&g_ui_defer_state, StorageIsUiActive(), ui_now,
+                              NULL)) {
+    if (g_log_file != INVALID_HANDLE_VALUE && StorageTryLock()) {
+      CloseLog();
+      StorageUnlock();
+    }
+    return;
+  }
+  FlushPendingUnderLock(true);
 }

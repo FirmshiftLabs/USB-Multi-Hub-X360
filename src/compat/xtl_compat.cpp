@@ -6,9 +6,11 @@
 #include "hub_config.h"
 
 static volatile DWORD g_last_error = 0;
+static volatile DWORD g_last_nt_status = 0;
 
 DWORD GetLastError(void) { return g_last_error; }
 void SetLastError(DWORD err) { g_last_error = err; }
+DWORD HubGetLastNtStatus(void) { return g_last_nt_status; }
 
 #if !defined(HUB_HOST_BUILD)
 
@@ -49,8 +51,14 @@ extern "C" NTSTATUS HubNtCreateFile(PHANDLE handle_out, DWORD desired_access,
       (uint32_t)create_disposition,
       (uint32_t)create_options,
   };
-  return (NTSTATUS)xa_kcall9((const void*)&NtCreateFile, args);
+  NTSTATUS st = (NTSTATUS)xa_kcall9((const void*)&NtCreateFile, args);
+  g_last_nt_status = (DWORD)st;
+  return st;
 }
+
+#endif  // !HUB_HOST_BUILD
+
+int hub_snprintf(char* out, size_t cap, const char* fmt, ...);
 
 static int ascii_ci_starts_with(const char* s, const char* prefix,
                                 size_t* out_len) {
@@ -70,6 +78,10 @@ static int ascii_ci_starts_with(const char* s, const char* prefix,
 static const char* translate_to_nt_path(const char* path, char* out,
                                         size_t cap) {
   if (!path || !*path || !out || cap == 0) return NULL;
+  if (strncmp(path, "\\??\\", 4) == 0) {
+    path += 4;
+    if (!*path) return NULL;
+  }
   if (path[0] == '\\') {
     size_t len = strlen(path);
     if (len >= cap) return NULL;
@@ -83,7 +95,8 @@ static const char* translate_to_nt_path(const char* path, char* out,
       ascii_ci_starts_with(path, "HubRoot:/", &prefix_len)) {
     nt_prefix = HubGetPluginDirNt();
     if (!nt_prefix || !nt_prefix[0]) {
-      nt_prefix = "\\Device\\Harddisk0\\Partition1";
+      nt_prefix = HubHasInternalHdd() ? "\\Device\\Harddisk0\\Partition1"
+                                      : "\\Device\\Mass0";
     }
   } else if (ascii_ci_starts_with(path, "Hdd:\\", &prefix_len) ||
              ascii_ci_starts_with(path, "Hdd:/", &prefix_len)) {
@@ -97,11 +110,15 @@ static const char* translate_to_nt_path(const char* path, char* out,
   } else if (ascii_ci_starts_with(path, "Usb2:\\", &prefix_len) ||
              ascii_ci_starts_with(path, "Usb2:/", &prefix_len)) {
     nt_prefix = "\\Device\\Mass2";
+  } else if (ascii_ci_starts_with(path, "Usb3:\\", &prefix_len) ||
+             ascii_ci_starts_with(path, "Usb3:/", &prefix_len)) {
+    nt_prefix = "\\Device\\Mass3";
   } else if (ascii_ci_starts_with(path, "Game:\\", &prefix_len) ||
              ascii_ci_starts_with(path, "Game:/", &prefix_len)) {
     nt_prefix = HubGetPluginDirNt();
     if (!nt_prefix || !nt_prefix[0]) {
-      nt_prefix = "\\Device\\Harddisk0\\Partition1";
+      nt_prefix = HubHasInternalHdd() ? "\\Device\\Harddisk0\\Partition1"
+                                      : "\\Device\\Mass0";
     }
   } else {
     // Unknown drive/bare filename: keep as-is with \??\ or fallback
@@ -115,12 +132,187 @@ static const char* translate_to_nt_path(const char* path, char* out,
   }
 
   const char* rest = path + prefix_len;
-  int r = hub_snprintf(out, cap, "%s\\%s", nt_prefix, rest);
+  while (*rest == '\\' || *rest == '/') ++rest;
+  size_t nt_len = strlen(nt_prefix);
+  while (nt_len > 0 &&
+         (nt_prefix[nt_len - 1] == '\\' || nt_prefix[nt_len - 1] == '/')) {
+    --nt_len;
+  }
+  int r = hub_snprintf(out, cap, "%.*s\\%s", (int)nt_len, nt_prefix, rest);
   if (r < 0 || (size_t)r >= cap) return NULL;
   for (size_t i = 0; out[i]; ++i) {
     if (out[i] == '/') out[i] = '\\';
   }
   return out;
+}
+
+static const char* const kUsbFallbackRoots[] = {
+    "\\System??\\Usb:",
+    "\\??\\Usb:",
+    "\\Device\\Mass0",
+    "\\Device\\Mass1",
+    "\\Device\\Mass2",
+    "\\Device\\Mass3",
+};
+static const size_t kUsbFallbackRootCount =
+    sizeof(kUsbFallbackRoots) / sizeof(kUsbFallbackRoots[0]);
+
+static const char* usb_dos_rest(LPCSTR filename) {
+  if (!filename) return NULL;
+  const char* p = filename;
+  size_t sys_len = 0;
+  if (strncmp(p, "\\??\\", 4) == 0) {
+    p += 4;
+  } else if (ascii_ci_starts_with(p, "\\System??\\", &sys_len)) {
+    p += sys_len;
+  }
+  size_t prefix_len = 0;
+  if (ascii_ci_starts_with(p, "Usb:\\", &prefix_len) ||
+      ascii_ci_starts_with(p, "Usb:/", &prefix_len)) {
+    const char* rest = p + prefix_len;
+    while (*rest == '\\' || *rest == '/') ++rest;
+    return rest;
+  }
+  return NULL;
+}
+
+static NTSTATUS select_usb_fallback_failure_status(NTSTATUS primary_st,
+                                                   int saw_name_not_found,
+                                                   NTSTATUS last_fb_st) {
+  if (primary_st == (NTSTATUS)0xC0000034L || saw_name_not_found) {
+    return (NTSTATUS)0xC0000034L;  // STATUS_OBJECT_NAME_NOT_FOUND
+  }
+  return primary_st != 0 ? primary_st : last_fb_st;
+}
+
+static const char* build_usb_fallback_path(size_t root_index, const char* rest,
+                                           char* out, size_t cap) {
+  if (root_index >= kUsbFallbackRootCount || !rest || !out || cap == 0) {
+    return NULL;
+  }
+  int n = hub_snprintf(out, cap, "%s\\%s", kUsbFallbackRoots[root_index], rest);
+  if (n <= 0 || (size_t)n >= cap) return NULL;
+  for (int k = 0; out[k]; ++k) {
+    if (out[k] == '/') out[k] = '\\';
+  }
+  return out;
+}
+
+static char ascii_lower_ch(char c) {
+  return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+}
+
+static const char* same_dir_target_leaf(const char* src_path,
+                                        const char* dst_path) {
+  if (!src_path || !dst_path) return NULL;
+  const char* src_slash = strrchr(src_path, '\\');
+  const char* dst_slash = strrchr(dst_path, '\\');
+  if (!src_slash || !dst_slash || dst_slash[1] == '\0') return NULL;
+  size_t src_dir_len = (size_t)(src_slash - src_path);
+  size_t dst_dir_len = (size_t)(dst_slash - dst_path);
+  if (src_dir_len != dst_dir_len) return NULL;
+  for (size_t i = 0; i < src_dir_len; ++i) {
+    if (ascii_lower_ch(src_path[i]) != ascii_lower_ch(dst_path[i])) {
+      return NULL;
+    }
+  }
+  return dst_slash + 1;
+}
+
+#ifdef HUB_HOST_BUILD
+extern "C" const char* HubTranslatePathForTest(const char* path, char* out,
+                                               size_t cap) {
+  return translate_to_nt_path(path, out, cap);
+}
+
+extern "C" const char* HubFormatUsbFallbackPathForTest(size_t fallback_index,
+                                                       const char* filename,
+                                                       char* out, size_t cap) {
+  const char* rest = usb_dos_rest(filename);
+  if (!rest) return NULL;
+  return build_usb_fallback_path(fallback_index, rest, out, cap);
+}
+
+extern "C" int HubFormatUsbMovePairForTest(size_t fallback_index,
+                                            const char* existing_name,
+                                            const char* new_name,
+                                            char* out_src, size_t src_cap,
+                                            char* out_dst, size_t dst_cap) {
+  const char* src_rest = usb_dos_rest(existing_name);
+  if (!src_rest ||
+      !build_usb_fallback_path(fallback_index, src_rest, out_src, src_cap)) {
+    return 0;
+  }
+  const char* dst_rest = usb_dos_rest(new_name);
+  if (dst_rest) {
+    return build_usb_fallback_path(fallback_index, dst_rest, out_dst, dst_cap) !=
+           NULL;
+  }
+  return translate_to_nt_path(new_name, out_dst, dst_cap) != NULL;
+}
+
+extern "C" int HubFormatMassMovePairForTest(size_t root_index,
+                                            const char* existing_name,
+                                            const char* new_name,
+                                            char* out_src, size_t src_cap,
+                                            char* out_dst, size_t dst_cap) {
+  if (root_index >= 4u) return 0;
+  return HubFormatUsbMovePairForTest(2u + root_index, existing_name, new_name,
+                                     out_src, src_cap, out_dst, dst_cap);
+}
+
+extern "C" const char* HubSameDirTargetLeafForTest(const char* src_path,
+                                                   const char* dst_path) {
+  return same_dir_target_leaf(src_path, dst_path);
+}
+
+extern "C" NTSTATUS HubSelectUsbFallbackFailureStatusForTest(
+    NTSTATUS primary_st, const NTSTATUS* fb_statuses, size_t fb_count) {
+  int saw_not_found = (primary_st == (NTSTATUS)0xC0000034L) ? 1 : 0;
+  NTSTATUS last_st = primary_st;
+  for (size_t i = 0; i < fb_count; ++i) {
+    last_st = fb_statuses[i];
+    if (fb_statuses[i] == (NTSTATUS)0xC0000034L) saw_not_found = 1;
+  }
+  return select_usb_fallback_failure_status(primary_st, saw_not_found, last_st);
+}
+#endif
+
+#if !defined(HUB_HOST_BUILD)
+
+static NTSTATUS create_nt_file_with_share_retry(PHANDLE out_h, DWORD access,
+                                                POBJECT_ATTRIBUTES oa,
+                                                PIO_STATUS_BLOCK io,
+                                                DWORD share_mode, DWORD disp,
+                                                DWORD create_options) {
+  *out_h = INVALID_HANDLE_VALUE;
+  NTSTATUS st = HubNtCreateFile(out_h, access, oa, io, NULL,
+                                FILE_ATTRIBUTE_NORMAL, share_mode, disp,
+                                create_options);
+  if ((st == (NTSTATUS)0xC000000DL || st == (NTSTATUS)0xC0000022L) &&
+      (share_mode & FILE_SHARE_DELETE) != 0u) {
+    *out_h = INVALID_HANDLE_VALUE;
+    st = HubNtCreateFile(out_h, access, oa, io, NULL, FILE_ATTRIBUTE_NORMAL,
+                         share_mode & (FILE_SHARE_READ | FILE_SHARE_WRITE),
+                         disp, create_options);
+  }
+  return st;
+}
+
+static NTSTATUS open_nt_file_once(const char* nt_path, DWORD access,
+                                  DWORD share_mode, DWORD disp, HANDLE* out_h) {
+  if (strncmp(nt_path, "\\??\\", 4) == 0) nt_path += 4;
+  ANSI_STRING as;
+  RtlInitAnsiString(&as, nt_path);
+  OBJECT_ATTRIBUTES oa;
+  oa.RootDirectory = (nt_path[0] == '\\') ? NULL : (HANDLE)(intptr_t)-3;
+  oa.ObjectName = &as;
+  oa.Attributes = 0x40u;  // OBJ_CASE_INSENSITIVE
+
+  IO_STATUS_BLOCK io = {};
+  return create_nt_file_with_share_retry(
+      out_h, access, &oa, &io, share_mode, disp,
+      0x00000060u /* SYNCHRONOUS_IO_NONALERT | NON_DIRECTORY_FILE */);
 }
 
 HANDLE CreateFileA(LPCSTR filename, DWORD desired_access, DWORD share_mode,
@@ -159,22 +351,29 @@ HANDLE CreateFileA(LPCSTR filename, DWORD desired_access, DWORD share_mode,
       return INVALID_HANDLE_VALUE;
   }
 
-  ANSI_STRING as;
-  RtlInitAnsiString(&as, nt_path);
-  OBJECT_ATTRIBUTES oa;
-  oa.RootDirectory = (nt_path[0] == '\\') ? NULL : (HANDLE)(intptr_t)-3;
-  oa.ObjectName = &as;
-  oa.Attributes = 0x40u;  // OBJ_CASE_INSENSITIVE
+  DWORD access = desired_access | SYNCHRONIZE_ACCESS | 0x00000080u;
 
-  IO_STATUS_BLOCK io = {};
   HANDLE h = INVALID_HANDLE_VALUE;
-  DWORD access = desired_access;
-  if (access & GENERIC_READ) access |= 0x00120089u;
-  if (access & GENERIC_WRITE) access |= 0x00120116u;
-  access = (access & ~0xC0000000u) | SYNCHRONIZE_ACCESS | 0x00000080u;
-  NTSTATUS st = HubNtCreateFile(&h, access, &oa, &io, NULL,
-                                FILE_ATTRIBUTE_NORMAL, share_mode, disp,
-                                0x00000060u /* SYNCHRONOUS_IO_NONALERT | NON_DIRECTORY_FILE */);
+  NTSTATUS primary_st = open_nt_file_once(nt_path, access, share_mode, disp, &h);
+  NTSTATUS st = primary_st;
+  if (!NT_SUCCESS(st)) {
+    int saw_not_found = (primary_st == (NTSTATUS)0xC0000034L) ? 1 : 0;
+    const char* rest = usb_dos_rest(filename);
+    if (rest) {
+      for (size_t i = 0; i < kUsbFallbackRootCount; ++i) {
+        char fb_buf[260];
+        if (build_usb_fallback_path(i, rest, fb_buf, sizeof(fb_buf))) {
+          st = open_nt_file_once(fb_buf, access, share_mode, disp, &h);
+          if (NT_SUCCESS(st)) break;
+          if (st == (NTSTATUS)0xC0000034L) saw_not_found = 1;
+        }
+      }
+    }
+    if (!NT_SUCCESS(st)) {
+      st = select_usb_fallback_failure_status(primary_st, saw_not_found, st);
+      g_last_nt_status = (DWORD)st;
+    }
+  }
   if (!NT_SUCCESS(st)) {
     SetLastError(RtlNtStatusToDosError(st));
     return INVALID_HANDLE_VALUE;
@@ -243,14 +442,14 @@ BOOL FlushFileBuffers(HANDLE file) {
 
 static NTSTATUS QueryFileEndOfFile(HANDLE file, LARGE_INTEGER* eof) {
   IO_STATUS_BLOCK io = {};
-  BYTE net_info[56] = {};
+  __declspec(align(8)) BYTE net_info[56] = {};
   NTSTATUS st = NtQueryInformationFile(file, &io, net_info, sizeof(net_info),
                                        34u /* FileNetworkOpenInformation */);
   if (NT_SUCCESS(st)) {
     memcpy(eof, net_info + 40, sizeof(*eof));
     return st;
   }
-  BYTE std_info[24] = {};
+  __declspec(align(8)) BYTE std_info[24] = {};
   st = NtQueryInformationFile(file, &io, std_info, sizeof(std_info),
                               5u /* FileStandardInformation */);
   if (NT_SUCCESS(st)) memcpy(eof, std_info + 8, sizeof(*eof));
@@ -272,7 +471,7 @@ DWORD SetFilePointer(HANDLE file, LONG distance, PLONG distance_high,
   if (move_method == FILE_BEGIN) {
     target_pos = offset;
   } else if (move_method == FILE_CURRENT) {
-    BYTE pos_info[8] = {};
+    __declspec(align(8)) BYTE pos_info[8] = {};
     NTSTATUS st = NtQueryInformationFile(file, &io, pos_info, sizeof(pos_info),
                                          14u /* FilePositionInformation */);
     if (!NT_SUCCESS(st)) {
@@ -313,7 +512,7 @@ BOOL SetEndOfFile(HANDLE file) {
     return FALSE;
   }
   IO_STATUS_BLOCK io = {};
-  BYTE pos_info[8] = {};
+  __declspec(align(8)) BYTE pos_info[8] = {};
   NTSTATUS st = NtQueryInformationFile(file, &io, pos_info, sizeof(pos_info),
                                        14u /* FilePositionInformation */);
   if (!NT_SUCCESS(st)) {
@@ -346,20 +545,42 @@ DWORD GetFileSize(HANDLE file, LPDWORD size_high) {
   return eof.LowPart;
 }
 
-DWORD GetFileAttributesA(LPCSTR filename) {
-  char nt_buf[260];
-  const char* nt_path = translate_to_nt_path(filename, nt_buf, sizeof(nt_buf));
-  if (!nt_path) return INVALID_FILE_ATTRIBUTES;
-
+static NTSTATUS query_nt_attrs_once(const char* nt_path, BYTE net_info[56]) {
+  if (strncmp(nt_path, "\\??\\", 4) == 0) nt_path += 4;
   ANSI_STRING as;
   RtlInitAnsiString(&as, nt_path);
   OBJECT_ATTRIBUTES oa;
   oa.RootDirectory = (nt_path[0] == '\\') ? NULL : (HANDLE)(intptr_t)-3;
   oa.ObjectName = &as;
   oa.Attributes = 0x40u;
+  return NtQueryFullAttributesFile(&oa, net_info);
+}
 
-  BYTE net_info[56] = {};
-  NTSTATUS st = NtQueryFullAttributesFile(&oa, net_info);
+DWORD GetFileAttributesA(LPCSTR filename) {
+  char nt_buf[260];
+  const char* nt_path = translate_to_nt_path(filename, nt_buf, sizeof(nt_buf));
+  if (!nt_path) return INVALID_FILE_ATTRIBUTES;
+
+  __declspec(align(8)) BYTE net_info[56] = {};
+  NTSTATUS primary_st = query_nt_attrs_once(nt_path, net_info);
+  NTSTATUS st = primary_st;
+  if (!NT_SUCCESS(st)) {
+    int saw_not_found = (primary_st == (NTSTATUS)0xC0000034L) ? 1 : 0;
+    const char* rest = usb_dos_rest(filename);
+    if (rest) {
+      for (size_t i = 0; i < kUsbFallbackRootCount; ++i) {
+        char fb_buf[260];
+        if (build_usb_fallback_path(i, rest, fb_buf, sizeof(fb_buf))) {
+          st = query_nt_attrs_once(fb_buf, net_info);
+          if (NT_SUCCESS(st)) break;
+          if (st == (NTSTATUS)0xC0000034L) saw_not_found = 1;
+        }
+      }
+    }
+    if (!NT_SUCCESS(st)) {
+      st = select_usb_fallback_failure_status(primary_st, saw_not_found, st);
+    }
+  }
   if (!NT_SUCCESS(st)) {
     SetLastError(RtlNtStatusToDosError(st));
     return INVALID_FILE_ATTRIBUTES;
@@ -370,11 +591,8 @@ DWORD GetFileAttributesA(LPCSTR filename) {
   return attrs;
 }
 
-BOOL DeleteFileA(LPCSTR filename) {
-  char nt_buf[260];
-  const char* nt_path = translate_to_nt_path(filename, nt_buf, sizeof(nt_buf));
-  if (!nt_path) return FALSE;
-
+static NTSTATUS delete_nt_file_once(const char* nt_path) {
+  if (strncmp(nt_path, "\\??\\", 4) == 0) nt_path += 4;
   ANSI_STRING as;
   RtlInitAnsiString(&as, nt_path);
   OBJECT_ATTRIBUTES oa;
@@ -384,17 +602,44 @@ BOOL DeleteFileA(LPCSTR filename) {
 
   HANDLE h = INVALID_HANDLE_VALUE;
   IO_STATUS_BLOCK io = {};
-  NTSTATUS st = HubNtCreateFile(&h, DELETE_ACCESS | SYNCHRONIZE_ACCESS, &oa, &io,
-                                NULL, FILE_ATTRIBUTE_NORMAL, 7u, 1u,
-                                0x00004040u);
-  if (!NT_SUCCESS(st)) {
-    SetLastError(RtlNtStatusToDosError(st));
-    return FALSE;
-  }
+  NTSTATUS st = create_nt_file_with_share_retry(
+      &h, DELETE_ACCESS | SYNCHRONIZE_ACCESS, &oa, &io, 7u, 1u, 0x00004040u);
+  if (!NT_SUCCESS(st)) return st;
   BYTE disp = 1;
   st = NtSetInformationFile(h, &io, &disp, sizeof(disp),
                             13u /* FileDispositionInformation */);
   NtClose(h);
+  return st;
+}
+
+BOOL DeleteFileA(LPCSTR filename) {
+  char nt_buf[260];
+  const char* nt_path = translate_to_nt_path(filename, nt_buf, sizeof(nt_buf));
+  if (!nt_path) {
+    SetLastError(ERROR_PATH_NOT_FOUND);
+    return FALSE;
+  }
+
+  NTSTATUS primary_st = delete_nt_file_once(nt_path);
+  NTSTATUS st = primary_st;
+  if (!NT_SUCCESS(st)) {
+    int saw_not_found = (primary_st == (NTSTATUS)0xC0000034L) ? 1 : 0;
+    const char* rest = usb_dos_rest(filename);
+    if (rest) {
+      for (size_t i = 0; i < kUsbFallbackRootCount; ++i) {
+        char fb_buf[260];
+        if (build_usb_fallback_path(i, rest, fb_buf, sizeof(fb_buf))) {
+          st = delete_nt_file_once(fb_buf);
+          if (NT_SUCCESS(st)) break;
+          if (st == (NTSTATUS)0xC0000034L) saw_not_found = 1;
+        }
+      }
+    }
+    if (!NT_SUCCESS(st)) {
+      st = select_usb_fallback_failure_status(primary_st, saw_not_found, st);
+      g_last_nt_status = (DWORD)st;
+    }
+  }
   if (!NT_SUCCESS(st)) {
     SetLastError(RtlNtStatusToDosError(st));
     return FALSE;
@@ -412,6 +657,45 @@ struct xbox_file_rename_info {
   ANSI_STRING FileName;
 };
 
+static NTSTATUS move_nt_file_once(const char* src_path, const char* dst_path) {
+  if (strncmp(src_path, "\\??\\", 4) == 0) src_path += 4;
+  if (strncmp(dst_path, "\\??\\", 4) == 0) dst_path += 4;
+  ANSI_STRING src_as;
+  RtlInitAnsiString(&src_as, src_path);
+  OBJECT_ATTRIBUTES oa;
+  oa.RootDirectory = (src_path[0] == '\\') ? NULL : (HANDLE)(intptr_t)-3;
+  oa.ObjectName = &src_as;
+  oa.Attributes = 0x40u;
+
+  HANDLE h = INVALID_HANDLE_VALUE;
+  IO_STATUS_BLOCK io = {};
+  NTSTATUS st = create_nt_file_with_share_retry(
+      &h, DELETE_ACCESS | SYNCHRONIZE_ACCESS, &oa, &io, 7u, 1u, 0x00004020u);
+  if (!NT_SUCCESS(st)) return st;
+
+  struct xbox_file_rename_info rename_info;
+  memset(&rename_info, 0, sizeof(rename_info));
+  rename_info.ReplaceIfExists = FALSE;
+  rename_info.RootDirectory = (dst_path[0] == '\\') ? NULL : (HANDLE)(intptr_t)-3;
+  RtlInitAnsiString(&rename_info.FileName, dst_path);
+
+  st = NtSetInformationFile(h, &io, &rename_info, sizeof(rename_info),
+                            10u /* FileRenameInformation */);
+  if (!NT_SUCCESS(st) && st != (NTSTATUS)0xC0000035L /* STATUS_OBJECT_NAME_COLLISION */) {
+    const char* leaf = same_dir_target_leaf(src_path, dst_path);
+    if (leaf) {
+      memset(&rename_info, 0, sizeof(rename_info));
+      rename_info.ReplaceIfExists = FALSE;
+      rename_info.RootDirectory = NULL;
+      RtlInitAnsiString(&rename_info.FileName, leaf);
+      st = NtSetInformationFile(h, &io, &rename_info, sizeof(rename_info),
+                                10u /* FileRenameInformation */);
+    }
+  }
+  NtClose(h);
+  return st;
+}
+
 BOOL MoveFileA(LPCSTR existing_name, LPCSTR new_name) {
   char nt_src[260];
   char nt_dst[260];
@@ -422,32 +706,36 @@ BOOL MoveFileA(LPCSTR existing_name, LPCSTR new_name) {
     return FALSE;
   }
 
-  ANSI_STRING src_as;
-  RtlInitAnsiString(&src_as, src_path);
-  OBJECT_ATTRIBUTES oa;
-  oa.RootDirectory = (src_path[0] == '\\') ? NULL : (HANDLE)(intptr_t)-3;
-  oa.ObjectName = &src_as;
-  oa.Attributes = 0x40u;
-
-  HANDLE h = INVALID_HANDLE_VALUE;
-  IO_STATUS_BLOCK io = {};
-  NTSTATUS st = HubNtCreateFile(&h, DELETE_ACCESS | SYNCHRONIZE_ACCESS, &oa, &io,
-                                NULL, FILE_ATTRIBUTE_NORMAL, 7u, 1u,
-                                0x00004020u);
+  NTSTATUS primary_st = move_nt_file_once(src_path, dst_path);
+  NTSTATUS st = primary_st;
   if (!NT_SUCCESS(st)) {
-    SetLastError(RtlNtStatusToDosError(st));
-    return FALSE;
+    int saw_not_found = (primary_st == (NTSTATUS)0xC0000034L) ? 1 : 0;
+    const char* src_rest = usb_dos_rest(existing_name);
+    if (src_rest) {
+      const char* dst_rest = usb_dos_rest(new_name);
+      for (size_t i = 0; i < kUsbFallbackRootCount; ++i) {
+        char fb_src[260];
+        char fb_dst[260];
+        if (!build_usb_fallback_path(i, src_rest, fb_src, sizeof(fb_src))) {
+          continue;
+        }
+        const char* eff_dst = dst_path;
+        if (dst_rest) {
+          if (!build_usb_fallback_path(i, dst_rest, fb_dst, sizeof(fb_dst))) {
+            continue;
+          }
+          eff_dst = fb_dst;
+        }
+        st = move_nt_file_once(fb_src, eff_dst);
+        if (NT_SUCCESS(st)) break;
+        if (st == (NTSTATUS)0xC0000034L) saw_not_found = 1;
+      }
+    }
+    if (!NT_SUCCESS(st)) {
+      st = select_usb_fallback_failure_status(primary_st, saw_not_found, st);
+      g_last_nt_status = (DWORD)st;
+    }
   }
-
-  struct xbox_file_rename_info rename_info;
-  memset(&rename_info, 0, sizeof(rename_info));
-  rename_info.ReplaceIfExists = FALSE;
-  rename_info.RootDirectory = (dst_path[0] == '\\') ? NULL : (HANDLE)(intptr_t)-3;
-  RtlInitAnsiString(&rename_info.FileName, dst_path);
-
-  st = NtSetInformationFile(h, &io, &rename_info, sizeof(rename_info),
-                            10u /* FileRenameInformation */);
-  NtClose(h);
   if (!NT_SUCCESS(st)) {
     SetLastError(RtlNtStatusToDosError(st));
     return FALSE;

@@ -3,9 +3,19 @@
 
 #include <string.h>
 
+#include "diagnostics_path.h"
+#include "storage_gate.h"
 #include "xtl.h"
 
 static struct hub_config g_hub_config;
+static struct HubBootSettleState g_boot_settle;
+static int g_has_internal_hdd = 1;
+static volatile LONG g_boot_settled_cache = 0;
+static volatile LONG g_disk_cfg_state = 0;
+#if !defined(HUB_HOST_BUILD)
+static HANDLE* g_exec_mod_ptr = NULL;
+static volatile LONG g_settle_lock = 0;
+#endif
 
 static char ascii_tolower(char c) {
   return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
@@ -221,80 +231,59 @@ int HubConfigShouldClaimAudioDevice(unsigned short vid, unsigned short pid,
 }
 
 #if !defined(HUB_HOST_BUILD)
-// Resolves <plugin_dir> directly from LDR_DATA_TABLE_ENTRY->FullDllName with
-// zero disk I/O. Returns true only when it yields a valid \Device\... path.
+static bool normalize_known_dos_plugin_dir(char* out, size_t cap) {
+  if (!out || !out[0]) return false;
+  const char* p = out;
+  if (strncmp(p, "\\??\\", 4) == 0) p += 4;
+
+  static const struct {
+    const char* dos_prefix;
+    size_t dos_len;
+    const char* nt_prefix;
+  } kMap[] = {
+      {"Hdd:", 4u, "\\Device\\Harddisk0\\Partition1"},
+      {"Usb0:", 5u, "\\Device\\Mass0"},
+      {"Usb1:", 5u, "\\Device\\Mass1"},
+      {"Usb2:", 5u, "\\Device\\Mass2"},
+      {"Usb3:", 5u, "\\Device\\Mass3"},
+  };
+  for (size_t i = 0; i < sizeof(kMap) / sizeof(kMap[0]); ++i) {
+    if (DiagnosticsStartsWithIgnoreCase(p, kMap[i].dos_prefix)) {
+      const char next = p[kMap[i].dos_len];
+      if (next != '\0' && next != '\\' && next != '/') continue;
+      char norm[MAX_PATH];
+      int n = hub_snprintf(norm, sizeof(norm), "%s%s", kMap[i].nt_prefix,
+                           p + kMap[i].dos_len);
+      if (n <= 0 || (size_t)n >= cap) return false;
+      memcpy(out, norm, (size_t)n + 1u);
+      return true;
+    }
+  }
+  return true;
+}
+
 static bool extract_plugin_dir_from_ldr(void* module_handle, char* out,
                                         size_t cap) {
   if (!out || cap == 0) return false;
   out[0] = '\0';
-  if (!module_handle) return false;
+  if (!module_handle || (((uintptr_t)module_handle & 3u) != 0u)) return false;
 
-  LDR_DATA_TABLE_ENTRY_MIN* ldr = (LDR_DATA_TABLE_ENTRY_MIN*)module_handle;
-  if (!ldr->FullDllName.Buffer || ldr->FullDllName.Length == 0 ||
-      ldr->FullDllName.Length >= 512) {
+  const LDR_DATA_TABLE_ENTRY_MIN* ldr =
+      (const LDR_DATA_TABLE_ENTRY_MIN*)module_handle;
+  if (!ldr->FullDllName.Buffer ||
+      (((uintptr_t)ldr->FullDllName.Buffer & 1u) != 0u)) {
     return false;
   }
 
-  ANSI_STRING ansi = {0, 0, NULL};
-  if (!NT_SUCCESS(RtlUnicodeStringToAnsiString(&ansi, &ldr->FullDllName,
-                                              TRUE)) ||
-      !ansi.Buffer) {
+  char raw_path[MAX_PATH];
+  if (!DiagnosticsExtractUtf16Path((const uint16_t*)ldr->FullDllName.Buffer,
+                                   (size_t)ldr->FullDllName.Length,
+                                   raw_path, sizeof(raw_path))) {
     return false;
   }
-
-  size_t len = ansi.Length;
-  if (len >= cap) len = cap - 1;
-  memcpy(out, ansi.Buffer, len);
-  out[len] = '\0';
-  RtlFreeAnsiString(&ansi);
-
-  // Trim filename down to directory (without trailing backslash).
-  char* slash = strrchr(out, '\\');
-  if (slash && slash > out) {
-    *slash = '\0';
-    if (strlen(out) > 8u && memcmp(out, "\\Device\\", 8u) == 0) {
-      return true;
-    }
-  }
-  out[0] = '\0';
-  return false;
-}
-
-static void extract_plugin_dir_nt(void* module_handle, char* out, size_t cap,
-                                  bool* have_exact_plugin_dir) {
-  if (!out || cap == 0) return;
-  out[0] = '\0';
-  if (have_exact_plugin_dir) *have_exact_plugin_dir = false;
-
-  if (extract_plugin_dir_from_ldr(module_handle, out, cap)) {
-    if (have_exact_plugin_dir) *have_exact_plugin_dir = true;
-    return;
-  }
-
-  // Fallback probe locations only when FullDllName wasn't populated
-  static const char* const kFallbackDirs[] = {
-      "\\Device\\Mass0",
-      "\\Device\\Mass1",
-      "\\Device\\Mass2",
-      "\\Device\\Harddisk0\\Partition1",
-      "\\Device\\Harddisk0\\Partition1\\Plugins",
-  };
-  for (size_t i = 0; i < sizeof(kFallbackDirs) / sizeof(kFallbackDirs[0]); ++i) {
-    char probe[260];
-    hub_snprintf(probe, sizeof(probe), "%s\\usb_multi_hub.ini", kFallbackDirs[i]);
-    if (GetFileAttributesA(probe) != INVALID_FILE_ATTRIBUTES) {
-      size_t n = strlen(kFallbackDirs[i]);
-      if (n >= cap) n = cap - 1;
-      memcpy(out, kFallbackDirs[i], n);
-      out[n] = '\0';
-      return;
-    }
-  }
-  const char* def = "\\Device\\Harddisk0\\Partition1";
-  size_t n = strlen(def);
-  if (n >= cap) n = cap - 1;
-  memcpy(out, def, n);
-  out[n] = '\0';
+  if (!DiagnosticsExtractPluginDir(raw_path, out, cap)) return false;
+  normalize_known_dos_plugin_dir(out, cap);
+  return out[0] != '\0';
 }
 
 static bool try_load_ini_file(const char* path, struct hub_config* cfg) {
@@ -323,49 +312,188 @@ static bool try_load_ini_file(const char* path, struct hub_config* cfg) {
 }
 #endif
 
-void HubConfigInit(void* module_handle, struct hub_config* out) {
-  struct hub_config* cfg = out ? out : &g_hub_config;
-  memset(cfg, 0, sizeof(*cfg));
-  HubConfigParseBuffer(NULL, 0, cfg);
+void HubBootSettleInit(struct HubBootSettleState* st,
+                       uint32_t attach_tick,
+                       uint32_t initial_title) {
+  if (!st) return;
+  st->attach_tick = attach_tick;
+  st->last_title_tick = attach_tick;
+  st->last_poll_tick = attach_tick;
+  st->accum_ms = 0u;
+  st->last_title = initial_title;
+  st->title_changed = 0;
+  st->settled = 0;
+}
 
+int HubBootSettlePoll(struct HubBootSettleState* st,
+                      uint32_t now_ms,
+                      uint32_t current_title,
+                      uint32_t min_attach_ms,
+                      uint32_t min_post_title_ms,
+                      uint32_t no_switch_fallback_ms) {
+  if (!st) return 1;
+  if (st->settled) return 1;
+  uint32_t delta = (uint32_t)(now_ms - st->last_poll_tick);
+  st->last_poll_tick = now_ms;
+  // Guard against backward ticks or multi-year NTP wall-clock jumps.
+  if (delta > 5000u) delta = 100u;
+  st->accum_ms += delta;
+  if (current_title != st->last_title) {
+    st->last_title = current_title;
+    st->last_title_tick = st->accum_ms;
+    st->title_changed = 1;
+    return 0;
+  }
+  if (st->accum_ms < min_attach_ms) return 0;
+  if (st->title_changed) {
+    uint32_t post_elapsed = (uint32_t)(st->accum_ms - st->last_title_tick);
+    if (post_elapsed < min_post_title_ms) return 0;
+  } else {
+    if (st->accum_ms < no_switch_fallback_ms) return 0;
+  }
+  st->settled = 1;
+  return 1;
+}
+
+int HubHasInternalHdd(void) { return g_has_internal_hdd; }
+
+#ifdef HUB_HOST_BUILD
+void HubSetHasInternalHddForTest(int has_hdd) {
+  g_has_internal_hdd = has_hdd ? 1 : 0;
+}
+#endif
+
+int HubIsBootStorageSettled(void) {
+  if (InterlockedCompareExchange(&g_boot_settled_cache, 0, 0) != 0) return 1;
 #if !defined(HUB_HOST_BUILD)
-  bool have_exact_plugin_dir = false;
-  extract_plugin_dir_nt(module_handle, cfg->plugin_dir_nt,
-                        sizeof(cfg->plugin_dir_nt), &have_exact_plugin_dir);
+  while (InterlockedCompareExchange(&g_settle_lock, 1, 0) != 0) {
+    Sleep(1);
+  }
+  uint32_t cur_title = (g_exec_mod_ptr != NULL)
+      ? (uint32_t)(uintptr_t)(*g_exec_mod_ptr)
+      : 0u;
+  int settled = HubBootSettlePoll(&g_boot_settle, GetTickCount(), cur_title,
+                                  8000u, 3000u, 12000u);
+  if (settled) InterlockedExchange(&g_boot_settled_cache, 1);
+  InterlockedExchange(&g_settle_lock, 0);
+  return settled;
+#else
+  return 1;
+#endif
+}
 
-  if (have_exact_plugin_dir) {
-    // Loaded from a known \Device\... directory: only probe next to the plugin
-    // so DllMain never stalls on unmounted USB/HDD partitions at boot.
+void HubEnsureConfigLoadedFromDisk(void) {
+  if (!HubIsBootStorageSettled()) return;
+  if (InterlockedCompareExchange(&g_disk_cfg_state, 1, 0) != 0) {
+#if !defined(HUB_HOST_BUILD)
+    while (InterlockedCompareExchange(&g_disk_cfg_state, 0, 0) == 1) {
+      Sleep(1);
+    }
+#endif
+    return;
+  }
+#if !defined(HUB_HOST_BUILD)
+  struct hub_config loaded_cfg = g_hub_config;
+  StorageLock();
+  if (loaded_cfg.plugin_dir_nt[0]) {
     char path[260];
     hub_snprintf(path, sizeof(path), "%s\\usb_multi_hub.ini",
-                 cfg->plugin_dir_nt);
-    try_load_ini_file(path, cfg);
+                 loaded_cfg.plugin_dir_nt);
+    try_load_ini_file(path, &loaded_cfg);
   } else {
-    static const char* const kIniCandidates[] = {
-        "%s\\usb_multi_hub.ini",
+    static const char* const kUsbIniCandidates[] = {
+        "Usb:\\usb_multi_hub.ini",
+        "Usb:\\Plugins\\usb_multi_hub.ini",
         "\\Device\\Mass0\\usb_multi_hub.ini",
         "\\Device\\Mass1\\usb_multi_hub.ini",
         "\\Device\\Mass2\\usb_multi_hub.ini",
         "\\Device\\Harddisk0\\Partition1\\usb_multi_hub.ini",
+        "\\Device\\Harddisk0\\Partition1\\Plugins\\usb_multi_hub.ini",
     };
-
-    for (size_t i = 0; i < sizeof(kIniCandidates) / sizeof(kIniCandidates[0]);
-         ++i) {
-      char path[260];
-      if (i == 0) {
-        if (!cfg->plugin_dir_nt[0]) continue;
-        hub_snprintf(path, sizeof(path), kIniCandidates[0], cfg->plugin_dir_nt);
-      } else {
-        size_t n = strlen(kIniCandidates[i]);
-        if (n >= sizeof(path)) n = sizeof(path) - 1;
-        memcpy(path, kIniCandidates[i], n);
-        path[n] = '\0';
+    size_t count = sizeof(kUsbIniCandidates) / sizeof(kUsbIniCandidates[0]);
+    for (size_t i = 0; i < count; ++i) {
+      if (!HubHasInternalHdd() &&
+          memcmp(kUsbIniCandidates[i], "\\Device\\Harddisk0\\Partition1", 28u) == 0) {
+        continue;
       }
-      if (try_load_ini_file(path, cfg)) break;
+      if (try_load_ini_file(kUsbIniCandidates[i], &loaded_cfg)) {
+        char* slash = strrchr(loaded_cfg.ini_path_nt, '\\');
+        if (slash && slash > loaded_cfg.ini_path_nt) {
+          size_t dlen = (size_t)(slash - loaded_cfg.ini_path_nt);
+          if (dlen >= sizeof(loaded_cfg.plugin_dir_nt))
+            dlen = sizeof(loaded_cfg.plugin_dir_nt) - 1;
+          memcpy(loaded_cfg.plugin_dir_nt, loaded_cfg.ini_path_nt, dlen);
+          loaded_cfg.plugin_dir_nt[dlen] = '\0';
+        }
+        break;
+      }
     }
   }
+  StorageUnlock();
+  g_hub_config = loaded_cfg;
+#endif
+  InterlockedExchange(&g_disk_cfg_state, 2);
+}
+
+int HubShouldRunXAdapterBootGrab(int enable_usb_audio,
+                                  int boot_unrec_done,
+                                  int has_unrec_dev,
+                                  int has_fw0,
+                                  int has_fw1) {
+  if (enable_usb_audio != 0) return 0;
+  if (boot_unrec_done != 0 || has_unrec_dev == 0) return 0;
+  return (has_fw0 != 0 || has_fw1 != 0) ? 1 : 0;
+}
+
+void HubConfigInit(void* module_handle, struct hub_config* out) {
+  struct hub_config* cfg = out ? out : &g_hub_config;
+  memset(cfg, 0, sizeof(*cfg));
+  HubConfigParseBuffer(NULL, 0, cfg);
+  InterlockedExchange(&g_boot_settled_cache, 0);
+  InterlockedExchange(&g_disk_cfg_state, 0);
+
+  uint32_t initial_title = 0;
+#if !defined(HUB_HOST_BUILD)
+  HANDLE krnl = GetModuleHandleA("xboxkrnl.exe");
+  void* pc_ldr = NULL;
+  if (krnl) {
+    void* hw_info = NULL;
+    if (NT_SUCCESS(XexGetProcedureAddress(krnl, 342u, &hw_info)) && hw_info) {
+      g_has_internal_hdd =
+          (((*(const volatile DWORD*)hw_info) & 0x20u) != 0u) ? 1 : 0;
+    } else {
+      g_has_internal_hdd = 1;
+    }
+
+    typedef NTSTATUS (*XexPcToFileHeaderFn)(PVOID, PVOID*);
+    XexPcToFileHeaderFn pc_to_ldr = NULL;
+    if (NT_SUCCESS(XexGetProcedureAddress(krnl, 412u, (void**)&pc_to_ldr)) &&
+        pc_to_ldr) {
+      PVOID found = NULL;
+      pc_to_ldr((PVOID)HubConfigInit, &found);
+      if (found) pc_ldr = found;
+    }
+
+    void* exec_mod = NULL;
+    if (NT_SUCCESS(XexGetProcedureAddress(krnl, 403u, &exec_mod)) && exec_mod) {
+      g_exec_mod_ptr = (HANDLE*)exec_mod;
+      initial_title = (uint32_t)(uintptr_t)(*g_exec_mod_ptr);
+    }
+  }
+  // Zero disk or symlink I/O during DLL_PROCESS_ATTACH. Only inspect our LDR path.
+  bool dir_ok = false;
+  if (pc_ldr) {
+    dir_ok = extract_plugin_dir_from_ldr(pc_ldr, cfg->plugin_dir_nt,
+                                         sizeof(cfg->plugin_dir_nt));
+  }
+  if (!dir_ok && module_handle && module_handle != pc_ldr) {
+    extract_plugin_dir_from_ldr(module_handle, cfg->plugin_dir_nt,
+                                sizeof(cfg->plugin_dir_nt));
+  }
+  HubBootSettleInit(&g_boot_settle, GetTickCount(), initial_title);
 #else
   (void)module_handle;
+  HubBootSettleInit(&g_boot_settle, 0u, initial_title);
 #endif
 
   if (out && out != &g_hub_config) {

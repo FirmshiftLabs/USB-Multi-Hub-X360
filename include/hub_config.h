@@ -4,10 +4,25 @@
 #define USB_MULTI_HUB_CONFIG_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+#ifndef HUB_VERSION_STRING
+#define HUB_VERSION_STRING "0.2.0"
+#endif
+
+struct HubBootSettleState {
+  uint32_t attach_tick;
+  uint32_t last_title_tick;
+  uint32_t last_poll_tick;
+  uint32_t accum_ms;
+  uint32_t last_title;
+  uint8_t title_changed;
+  uint8_t settled;
+};
 
 struct hub_config {
   int enable_usbd_sec_patch;
@@ -38,6 +53,27 @@ void HubConfigInit(void* module_handle, struct hub_config* out);
 
 const struct hub_config* HubConfigGet(void);
 const char* HubGetPluginDirNt(void);
+
+void HubBootSettleInit(struct HubBootSettleState* st,
+                       uint32_t attach_tick,
+                       uint32_t initial_title);
+int HubBootSettlePoll(struct HubBootSettleState* st,
+                      uint32_t now_ms,
+                      uint32_t current_title,
+                      uint32_t min_attach_ms,
+                      uint32_t min_post_title_ms,
+                      uint32_t no_switch_fallback_ms);
+int HubHasInternalHdd(void);
+int HubIsBootStorageSettled(void);
+void HubEnsureConfigLoadedFromDisk(void);
+int HubShouldRunXAdapterBootGrab(int enable_usb_audio,
+                                  int boot_unrec_done,
+                                  int has_unrec_dev,
+                                  int has_fw0,
+                                  int has_fw1);
+#ifdef HUB_HOST_BUILD
+void HubSetHasInternalHddForTest(int has_hdd);
+#endif
 
 #ifdef __cplusplus
 }

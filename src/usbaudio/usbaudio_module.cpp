@@ -464,15 +464,24 @@ static DWORD CountUnrecognizedEntries() {
   return count;
 }
 
+static void FlushBootRescanDma(const void* ptr, DWORD bytes) {
+  if (!ptr || !bytes) return;
+  uintptr_t start = (uintptr_t)ptr & ~(uintptr_t)127u;
+  uintptr_t end = ((uintptr_t)ptr + bytes + 127u) & ~(uintptr_t)127u;
+  for (uintptr_t addr = start; addr < end; addr += 128u)
+    __dcbst((const void*)addr);
+  __sync();
+}
+
 static bool EnsureBootRescanContext() {
   if (g_boot_rescan_ctx) return true;
 #ifdef HUB_HOST_BUILD
   static BYTE g_host_rescan_ctx[kResetAllCtxBytes];
   g_boot_rescan_ctx = g_host_rescan_ctx;
 #else
-  PVOID raw = ExAllocatePool(kResetAllCtxBytes + 128u);
+  PVOID raw = ExAllocatePool(kResetAllCtxBytes + 0x1000u);
   if (!raw) return false;
-  uintptr_t aligned = ((uintptr_t)raw + 127u) & ~(uintptr_t)127u;
+  uintptr_t aligned = ((uintptr_t)raw + 0xFFFu) & ~(uintptr_t)0xFFFu;
   g_boot_rescan_ctx = (BYTE*)aligned;
 #endif
   memset(g_boot_rescan_ctx, 0, kResetAllCtxBytes);
@@ -481,6 +490,26 @@ static bool EnsureBootRescanContext() {
 
 static void RunResetAllUnrecognizedOnDpc(void* context) {
   if (g_reset_all_unrecognized && context) g_reset_all_unrecognized(context);
+}
+
+static bool AnySavedUnrecState(bool* out_any_mask = 0, bool* out_any_hub = 0) {
+  bool any_mask = false;
+  for (DWORD controller = 0; controller < 4; ++controller) {
+    if (g_boot_unrec_masks[controller] != 0u) {
+      any_mask = true;
+      break;
+    }
+  }
+  bool any_hub = false;
+  for (DWORD i = 0; i < 20; ++i) {
+    if (g_saved_unrec[i].hub && g_saved_unrec[i].bits) {
+      any_hub = true;
+      break;
+    }
+  }
+  if (out_any_mask) *out_any_mask = any_mask;
+  if (out_any_hub) *out_any_hub = any_hub;
+  return any_mask || any_hub;
 }
 
 static void CaptureBootUnrecognizedMasks() {
@@ -503,11 +532,23 @@ static void CaptureBootUnrecognizedMasks() {
       }
     }
   }
-  if (!g_get_root_hub_device_node) return;
+  bool any_mask = false;
+  bool any_hub = false;
+  AnySavedUnrecState(&any_mask, &any_hub);
+  if (!any_hub || !g_get_root_hub_device_node) return;
   for (DWORD controller = 0; controller < 4; ++controller) {
     DeviceHandle* root = g_get_root_hub_device_node(controller);
     if (root) g_boot_unrec_masks[controller] |= UnrecognizedPortMaskForHub(root);
   }
+}
+
+static UsbInterfaceDescriptor* QueryNodeInterfaceDescriptorOnDpc(
+    DeviceHandle* node, DWORD controller) {
+  if (!node || controller >= 4u || !g_get_interface_descriptor) return 0;
+  if (((BYTE**)kUsbDeviceStateTable)[controller] == 0) return 0;
+  const DWORD node_ctrl = (*((const BYTE*)node + 8)) & 3u;
+  if (((BYTE**)kUsbDeviceStateTable)[node_ctrl] == 0) return 0;
+  return g_get_interface_descriptor(node);
 }
 
 static bool HasActiveAudioMatch(DeviceHandle* node, UsbInterfaceDescriptor* ifd,
@@ -558,7 +599,7 @@ static DWORD CountRootHubPorts(const BYTE* pool, DeviceHandle* root,
     DeviceHandle* device = g_get_port_device_node(root, port);
     if (!device || !InNodePool(pool, device)) continue;
     UsbInterfaceDescriptor* ifd =
-        g_get_interface_descriptor ? g_get_interface_descriptor(device) : 0;
+        QueryNodeInterfaceDescriptorOnDpc(device, controller);
     if (IsHubDeviceNode(pool, device, ifd, attached_audio, controller)) ++count;
   }
   return count;
@@ -585,7 +626,7 @@ static void MaybeMarkSingleUnconfiguredRootHubPort(const BYTE* pool,
   }
   if (occupied == 1u && only_dev) {
     UsbInterfaceDescriptor* ifd =
-        g_get_interface_descriptor ? g_get_interface_descriptor(only_dev) : 0;
+        QueryNodeInterfaceDescriptorOnDpc(only_dev, controller);
     const bool same_audio =
         HasActiveAudioMatch(only_dev, ifd, attached_audio, controller);
     if (only_dev->driver == 0 && !ifd && !same_audio) {
@@ -626,7 +667,7 @@ static void InspectHubSubtreeForBootRecovery(const BYTE* pool,
     }
     has_pool_child = true;
     UsbInterfaceDescriptor* cifd =
-        g_get_interface_descriptor ? g_get_interface_descriptor(child) : 0;
+        QueryNodeInterfaceDescriptorOnDpc(child, controller);
     if (cifd && cifd->interface_class == 0x08u) {
       *out_unsafe = true;
       return;
@@ -668,11 +709,41 @@ static void InspectHubSubtreeForBootRecovery(const BYTE* pool,
   }
 }
 
-static bool HasPendingBootXInputRecovery() {
-  CaptureBootUnrecognizedMasks();
-  if (!g_get_root_hub_device_node || !g_get_port_device_node) return false;
-  const bool attached_audio = g_playback_handle != 0;
+struct Tier3PortSnapshot {
+  DeviceHandle* device;
+  bool present;
+  bool has_driver;
+  bool same_audio;
+  bool is_hub;
+  bool has_ifd;
+  BYTE if_class;
+  BYTE if_subclass;
+  bool hub_unsafe;
+  bool hub_active_audio;
+  bool hub_unclaimed_xinput;
+  bool hub_unrec_child;
+};
+
+struct Tier3ControllerSnapshot {
+  DeviceHandle* root;
+  bool valid;
+  bool had_saved_unrec_ext_hub;
+  DWORD unrec_mask;
+  Tier3PortSnapshot ports[8];
+};
+
+struct Tier3OhciSnapshot {
+  bool attached_audio;
+  volatile LONG completed;
+  Tier3ControllerSnapshot controllers[4];
+};
+
+static void SnapshotTier3OhciOnDpc(void* context) {
+  Tier3OhciSnapshot* snap = (Tier3OhciSnapshot*)context;
+  if (!snap || !g_get_root_hub_device_node || !g_get_port_device_node) return;
+  const bool attached_audio = snap->attached_audio;
   for (DWORD controller = 0; controller < 4; ++controller) {
+    Tier3ControllerSnapshot& cs = snap->controllers[controller];
     BYTE* hcd = ((BYTE**)kUsbHcdTable)[controller];
     DeviceHandle* root = g_get_root_hub_device_node(controller);
     BYTE* pool = hcd ? *(BYTE**)(hcd + 0x40) : 0;
@@ -680,39 +751,80 @@ static bool HasPendingBootXInputRecovery() {
         *(DeviceHandle**)(hcd + 0x48) != root) {
       continue;
     }
+    cs.valid = true;
+    cs.root = root;
+    cs.had_saved_unrec_ext_hub = PoolHasSavedUnrecExternalHub(pool, root);
+    g_boot_unrec_masks[controller] |= UnrecognizedPortMaskForHub(root);
     const DWORD root_hub_count =
         CountRootHubPorts(pool, root, attached_audio, controller);
     MaybeMarkSingleUnconfiguredRootHubPort(pool, root, root_hub_count,
                                            attached_audio, controller);
+    cs.unrec_mask = g_boot_unrec_masks[controller];
     for (DWORD port = 0; port < 8; ++port) {
       DeviceHandle* device = g_get_port_device_node(root, port);
       if (!device || !InNodePool(pool, device)) continue;
+      Tier3PortSnapshot& ps = cs.ports[port];
+      ps.present = true;
+      ps.device = device;
+      ps.has_driver = (device->driver != 0);
       UsbInterfaceDescriptor* ifd =
-          g_get_interface_descriptor ? g_get_interface_descriptor(device) : 0;
-      const bool same_audio =
+          QueryNodeInterfaceDescriptorOnDpc(device, controller);
+      ps.has_ifd = (ifd != 0);
+      ps.if_class = ifd ? ifd->interface_class : 0;
+      ps.if_subclass = ifd ? ifd->interface_subclass : 0;
+      ps.same_audio =
           HasActiveAudioMatch(device, ifd, attached_audio, controller);
-      const bool is_hub =
+      ps.is_hub =
           IsHubDeviceNode(pool, device, ifd, attached_audio, controller);
-      if (usb_boot::ShouldResetBootPort(
-              g_boot_unrec_masks[controller], g_boot_reset_done_masks[controller],
-              port, true, same_audio, device->driver != 0,
-              is_hub ? 0x09u : 0u, ifd != 0,
-              ifd ? ifd->interface_class : 0,
-              ifd ? ifd->interface_subclass : 0)) {
-        return true;
-      }
-      if (is_hub) {
-        bool unsafe = false, active_audio = false;
-        bool unclaimed_xinput = false, unrec_child = false;
+      if (ps.is_hub) {
         InspectHubSubtreeForBootRecovery(
             pool, root, device, ifd, root_hub_count, attached_audio,
-            controller, 0u, &unsafe, &active_audio, &unclaimed_xinput,
-            &unrec_child);
-        if (usb_boot::ShouldResetBootHubPort(
-                g_boot_reset_done_masks[controller], port, true, unsafe,
-                active_audio, unclaimed_xinput, unrec_child)) {
-          return true;
-        }
+            controller, 0u, &ps.hub_unsafe, &ps.hub_active_audio,
+            &ps.hub_unclaimed_xinput, &ps.hub_unrec_child);
+      }
+    }
+  }
+  snap->completed = 1;
+}
+
+static bool CaptureTier3OhciSnapshot(Tier3OhciSnapshot* out) {
+  if (!out || !g_get_root_hub_device_node || !g_get_port_device_node)
+    return false;
+  memset(out, 0, sizeof(*out));
+  out->attached_audio = (g_playback_handle != 0);
+  if (UsbTransportRunUnattached(SnapshotTier3OhciOnDpc, out) < 0) return false;
+  return out->completed != 0;
+}
+
+static bool HasPendingBootXInputRecovery() {
+  CaptureBootUnrecognizedMasks();
+  bool any_mask = false;
+  bool any_hub = false;
+  AnySavedUnrecState(&any_mask, &any_hub);
+  if (!usb_boot::ShouldRunTier3OhciScan(CountUnrecognizedEntries(), any_mask,
+                                        any_hub)) {
+    return false;
+  }
+  Tier3OhciSnapshot snap;
+  if (!CaptureTier3OhciSnapshot(&snap)) return false;
+  for (DWORD controller = 0; controller < 4; ++controller) {
+    const Tier3ControllerSnapshot& cs = snap.controllers[controller];
+    if (!cs.valid) continue;
+    for (DWORD port = 0; port < 8; ++port) {
+      const Tier3PortSnapshot& ps = cs.ports[port];
+      if (!ps.present) continue;
+      if (usb_boot::ShouldResetBootPort(
+              cs.unrec_mask, g_boot_reset_done_masks[controller], port, true,
+              ps.same_audio, ps.has_driver, ps.is_hub ? 0x09u : 0u, ps.has_ifd,
+              ps.if_class, ps.if_subclass)) {
+        return true;
+      }
+      if (ps.is_hub &&
+          usb_boot::ShouldResetBootHubPort(
+              g_boot_reset_done_masks[controller], port, true, ps.hub_unsafe,
+              ps.hub_active_audio, ps.hub_unclaimed_xinput,
+              ps.hub_unrec_child)) {
+        return true;
       }
     }
   }
@@ -743,13 +855,15 @@ static bool TryResetTier1CachedConfig(DWORD pass, DWORD unrec_entries) {
   for (DWORD controller = 0; controller < 4; ++controller) {
     BYTE* hcd = ((BYTE**)kUsbHcdTable)[controller];
     BYTE* context = ((BYTE**)kUsbDeviceStateTable)[controller];
-    DeviceHandle* root = g_get_root_hub_device_node(controller);
-    if (!hcd || !(hcd[0x96] & 2) || !context || !root ||
+    if (!hcd || !(hcd[0x96] & 2) || !context ||
         *(BYTE**)context != hcd ||
-        *(DeviceHandle**)(hcd + 0x48) != root ||
         *(DWORD*)(context + 4) != 0 || *(DWORD*)(context + 8) != 0 ||
         context[0x27A] != controller || context[0x27E] != 0 ||
         !HasSupportedPlayback(context + 0x60)) {
+      continue;
+    }
+    DeviceHandle* root = g_get_root_hub_device_node(controller);
+    if (!root || *(DeviceHandle**)(hcd + 0x48) != root) {
       continue;
     }
 
@@ -860,22 +974,34 @@ static bool TryResetTier2UnrecognizedList(DWORD pass) {
   LONG dispatch_status = -1;
   LONG signal_state = 0;
   if (!g_playback_handle && g_device_gate.available() && !HubIsUnloading()) {
-    memset(g_boot_rescan_ctx, 0, kResetAllCtxBytes);
-    KeInitializeEvent(g_boot_rescan_ctx + kResetAllEventOffset, 0, 0);
-    __lwsync();
-    dispatch_status = UsbTransportRunUnattached(
-        RunResetAllUnrecognizedOnDpc, g_boot_rescan_ctx);
-    if (dispatch_status >= 0) {
-      volatile LONG* done = (volatile LONG*)(
-          g_boot_rescan_ctx + kResetAllEventOffset + 4);
-      for (DWORD waited = 0; waited < 10000u && !HubIsUnloading(); waited += 50u) {
-        __lwsync();
-        signal_state = *done;
-        if (signal_state) break;
-        Sleep(50);
-      }
-      if (signal_state && !g_playback_handle) {
+    if (pass == 1u && HubDidBootUnrecRescanComplete()) {
+      dispatch_status = 0;
+      signal_state = 2;
+      if (!g_playback_handle) {
         WaitForPlaybackAttach(had_ext_hub ? 1800u : 600u);
+      }
+    } else {
+      memset(g_boot_rescan_ctx, 0, kResetAllCtxBytes);
+      KeInitializeEvent(g_boot_rescan_ctx + kResetAllEventOffset, 0, 0);
+      FlushBootRescanDma(g_boot_rescan_ctx, kResetAllCtxBytes);
+      __lwsync();
+      dispatch_status = UsbTransportRunUnattached(
+          RunResetAllUnrecognizedOnDpc, g_boot_rescan_ctx);
+      if (dispatch_status >= 0) {
+        volatile LONG* done = (volatile LONG*)(
+            g_boot_rescan_ctx + kResetAllEventOffset + 4);
+        for (DWORD waited = 0; waited < 10000u && !HubIsUnloading(); waited += 50u) {
+          __lwsync();
+          signal_state = *done;
+          if (signal_state) break;
+          Sleep(50);
+        }
+        if (signal_state) {
+          HubNoteBootUnrecRescanCompleted();
+          if (!g_playback_handle) {
+            WaitForPlaybackAttach(had_ext_hub ? 1800u : 600u);
+          }
+        }
       }
     }
   }
@@ -887,7 +1013,7 @@ static bool TryResetTier2UnrecognizedList(DWORD pass) {
   }
 
   const DWORD detail = dispatch_status >= 0
-      ? (signal_state ? 1u : 0u)
+      ? (signal_state == 2 ? 2u : (signal_state ? 1u : 0u))
       : (DWORD)dispatch_status;
   DiagnosticsBootScan(pass, 2, unrec_entries, detail,
                       g_playback_handle ? 1u : 0u);
@@ -899,57 +1025,43 @@ static bool TryResetTier2UnrecognizedList(DWORD pass) {
 // was wiped by Tier 2 or a title transition.
 static bool TryResetTier3OhciComposite(DWORD pass, DWORD unrec_entries) {
   if (!ValidateResetRoutine()) return false;
+  bool any_mask = false;
+  bool any_hub = false;
+  AnySavedUnrecState(&any_mask, &any_hub);
+  if (!usb_boot::ShouldRunTier3OhciScan(unrec_entries, any_mask, any_hub)) {
+    return false;
+  }
+
+  Tier3OhciSnapshot snap;
+  if (!CaptureTier3OhciSnapshot(&snap)) return false;
+
   bool attempted = false;
   DWORD diag_summary = 0;
 
   for (DWORD controller = 0; controller < 4 && !HubIsUnloading(); ++controller) {
-    BYTE* hcd = ((BYTE**)kUsbHcdTable)[controller];
-    DeviceHandle* root = g_get_root_hub_device_node(controller);
-    BYTE* pool = hcd ? *(BYTE**)(hcd + 0x40) : 0;
-    if (!hcd || !(hcd[0x96] & 2) || !root || !InNodePool(pool, root) ||
-        *(DeviceHandle**)(hcd + 0x48) != root) {
-      continue;
-    }
+    const Tier3ControllerSnapshot& cs = snap.controllers[controller];
+    if (!cs.valid || !cs.root) continue;
 
-    if (PoolHasSavedUnrecExternalHub(pool, root))
+    if (cs.had_saved_unrec_ext_hub)
       diag_summary |= (1u << (24u + controller));
-    g_boot_unrec_masks[controller] |= UnrecognizedPortMaskForHub(root);
-    const bool attached_audio = g_playback_handle != 0;
-    const DWORD root_hub_count =
-        CountRootHubPorts(pool, root, attached_audio, controller);
-    MaybeMarkSingleUnconfiguredRootHubPort(pool, root, root_hub_count,
-                                           attached_audio, controller);
     for (DWORD port = 0; port < 8 && !HubIsUnloading(); ++port) {
+      const Tier3PortSnapshot& ps = cs.ports[port];
+      if (!ps.present) continue;
       const bool has_playback =
-          attached_audio || !g_device_gate.available();
-      DeviceHandle* device = g_get_port_device_node(root, port);
-      if (!device || !InNodePool(pool, device)) continue;
-      UsbInterfaceDescriptor* ifd =
-          g_get_interface_descriptor ? g_get_interface_descriptor(device) : 0;
-      const bool same_audio =
-          HasActiveAudioMatch(device, ifd, attached_audio, controller);
-      const bool is_hub =
-          IsHubDeviceNode(pool, device, ifd, attached_audio, controller);
+          snap.attached_audio || !g_device_gate.available();
       bool reset_direct = usb_boot::ShouldResetBootPort(
-          g_boot_unrec_masks[controller], g_boot_reset_done_masks[controller],
-          port, has_playback, same_audio, device->driver != 0,
-          is_hub ? 0x09u : 0u, ifd != 0,
-          ifd ? ifd->interface_class : 0,
-          ifd ? ifd->interface_subclass : 0);
+          cs.unrec_mask, g_boot_reset_done_masks[controller],
+          port, has_playback, ps.same_audio, ps.has_driver,
+          ps.is_hub ? 0x09u : 0u, ps.has_ifd, ps.if_class, ps.if_subclass);
       bool reset_hub = false;
-      if (!reset_direct && is_hub) {
+      if (!reset_direct && ps.is_hub) {
         diag_summary |= (1u << (16u + port));
-        bool unsafe = false, active_audio = false;
-        bool unclaimed_xinput = false, unrec_child = false;
-        InspectHubSubtreeForBootRecovery(
-            pool, root, device, ifd, root_hub_count, attached_audio,
-            controller, 0u, &unsafe, &active_audio, &unclaimed_xinput,
-            &unrec_child);
-        if (unsafe) diag_summary |= (1u << (8u + port));
-        if (active_audio) diag_summary |= (1u << port);
+        if (ps.hub_unsafe) diag_summary |= (1u << (8u + port));
+        if (ps.hub_active_audio) diag_summary |= (1u << port);
         reset_hub = usb_boot::ShouldResetBootHubPort(
-            g_boot_reset_done_masks[controller], port, has_playback, unsafe,
-            active_audio, unclaimed_xinput, unrec_child);
+            g_boot_reset_done_masks[controller], port, has_playback,
+            ps.hub_unsafe, ps.hub_active_audio, ps.hub_unclaimed_xinput,
+            ps.hub_unrec_child);
       }
       if (!reset_direct && !reset_hub) {
         continue;
@@ -958,7 +1070,7 @@ static bool TryResetTier3OhciComposite(DWORD pass, DWORD unrec_entries) {
       g_boot_reset_done_masks[controller] |= (1u << port);
       attempted = true;
       HubBootUsbLock();
-      ((ResetRootHubPortFn)kResetRootHubPort)(root, port);
+      ((ResetRootHubPortFn)kResetRootHubPort)(cs.root, port);
       HubBootUsbUnlock();
       bool attached = false;
       if (!has_playback) {
@@ -972,6 +1084,7 @@ static bool TryResetTier3OhciComposite(DWORD pass, DWORD unrec_entries) {
           (reset_hub ? 0x10000u : 0u) | (controller << 8) | (port & 0xFFu),
           attached ? 1u : 0u);
       if (attached && !HasPendingBootXInputRecovery()) return true;
+      if (!CaptureTier3OhciSnapshot(&snap)) return attempted;
     }
   }
   if (!attempted) {
@@ -1000,6 +1113,11 @@ static bool ReenumerateBootDevice(DWORD pass) {
       if (g_boot_unrec_masks[controller]) ++unrec_entries;
     }
   }
+  if (!unrec_entries) {
+    for (DWORD i = 0; i < 20; ++i) {
+      if (g_saved_unrec[i].hub && g_saved_unrec[i].bits) ++unrec_entries;
+    }
+  }
 
   bool logged = false;
   if (!g_playback_handle && g_device_gate.available() && !HubIsUnloading()) {
@@ -1012,7 +1130,15 @@ static bool ReenumerateBootDevice(DWORD pass) {
     if (g_playback_handle && !HasPendingBootXInputRecovery()) return true;
   }
 
-  if (((!g_playback_handle && g_device_gate.available()) ||
+  bool any_mask = false;
+  bool any_hub = false;
+  AnySavedUnrecState(&any_mask, &any_hub);
+  const bool has_tier3_work = usb_boot::ShouldRunTier3OhciScan(
+      unrec_entries ? unrec_entries : CountUnrecognizedEntries(),
+      any_mask, any_hub);
+
+  if (has_tier3_work &&
+      ((!g_playback_handle && g_device_gate.available()) ||
        HasPendingBootXInputRecovery()) &&
       !HubIsUnloading()) {
     if (TryResetTier3OhciComposite(pass, unrec_entries)) logged = true;
@@ -1227,12 +1353,54 @@ static DWORD WINAPI AudioWorker(void*) {
           break;
         }
       }
+      if (!g_playback_handle && !g_device_gate.available()) {
+        g_audio_api.playback_handle = (void*)g_playback_handle;
+        AudioTick(&g_audio_api);
+      }
+      Sleep(100);
+    }
+    while (!HubIsUnloading() && !HubIsBootStorageSettled() &&
+           (!g_playback_handle || HasPendingBootXInputRecovery())) {
+      if (!g_playback_handle && !g_device_gate.available()) {
+        g_audio_api.playback_handle = (void*)g_playback_handle;
+        AudioTick(&g_audio_api);
+      }
       Sleep(100);
     }
   }
+  for (DWORD rearm_wait = 0;
+       rearm_wait < 1500u && !g_playback_handle &&
+       !g_device_gate.available() && !HubIsUnloading();
+       rearm_wait += 50u) {
+    g_audio_api.playback_handle = (void*)g_playback_handle;
+    AudioTick(&g_audio_api);
+    Sleep(50);
+  }
   if ((!g_playback_handle || HasPendingBootXInputRecovery()) &&
-      !HubIsUnloading()) {
-    ReenumerateBootDevice(1);
+      HubIsBootStorageSettled() && !HubIsUnloading()) {
+    for (DWORD cfg_wait = 0;
+         cfg_wait < 2000u && !SettingsIsBootLoadDone() && !HubIsUnloading();
+         cfg_wait += 50u) {
+      if (!g_playback_handle && !g_device_gate.available()) {
+        g_audio_api.playback_handle = (void*)g_playback_handle;
+        AudioTick(&g_audio_api);
+      }
+      Sleep(50);
+    }
+    if (!HubIsUnloading()) {
+      CaptureBootUnrecognizedMasks();
+      const DWORD unrec_now = CountUnrecognizedEntries();
+      bool boot_any_mask = false;
+      bool boot_any_hub = false;
+      AnySavedUnrecState(&boot_any_mask, &boot_any_hub);
+      const DWORD saved_flags =
+          (boot_any_mask ? 1u : 0u) | (boot_any_hub ? 2u : 0u);
+      DiagnosticsBootStage("scan_enter", unrec_now, saved_flags);
+      DiagnosticsFlushBootNow();
+      ReenumerateBootDevice(1);
+      DiagnosticsBootStage("scan_done", g_playback_handle ? 1u : 0u, 0u);
+      DiagnosticsFlushBootNow();
+    }
   }
 
   bool did_pass2 = false;
@@ -1354,10 +1522,10 @@ int UsbAudioModuleInit(void* module) {
     return 0;
   }
   XexPcToFileHeaderFn pc_to_file_header = 0;
-  PVOID loader_entry = module;
+  PVOID pc_loader_entry = 0;
   if (Resolve(kernel, 412, &pc_to_file_header))
-    pc_to_file_header((PVOID)DiagnosticsInitialize, &loader_entry);
-  DiagnosticsInitialize(loader_entry, version->build);
+    pc_to_file_header((PVOID)DiagnosticsInitialize, &pc_loader_entry);
+  DiagnosticsInitialize(pc_loader_entry, module, version->build);
   StorageInitialize();
   SettingsInitialize();
 

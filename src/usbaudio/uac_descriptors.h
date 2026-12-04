@@ -104,13 +104,26 @@ inline uint16_t SelectInitialHardwareVolume(uint16_t raw_max) {
 }
 
 // Microphones often advertise signed 8.8 dB preamp ranges (e.g. +12..+24 dB)
-// or 0..100 vendor scales (e.g. 0x0064 on GameSir G7 Pro). Cap signed dB
-// capture maxima at +6.0 dB (0x0600) or 0 dB (0x0000) to avoid overdrive while
-// keeping <= 0x00FF vendor scales at 100%.
+// or non-negative vendor scales (e.g. 0..0x0064 on G7 Pro, 0..0x0500 on
+// HyperX 41.03). Keep values <= 0x0600 (+6.0 dB) intact and cap signed
+// high-gain preamps at +6.0 dB (0x0600) to prevent overdrive.
 inline uint16_t SelectInitialCaptureHardwareVolume(uint16_t raw_max) {
-  if ((int16_t)raw_max <= 0x00FF) return raw_max;
-  if ((int16_t)raw_max >= 0x0600) return 0x0600u;
-  return 0x0000u;
+  if ((int16_t)raw_max <= 0x0600) return raw_max;
+  return 0x0600u;
+}
+
+inline uint16_t SelectInitialCaptureHardwareVolumeRange(
+    bool have_min, uint16_t raw_min, uint16_t raw_max,
+    bool have_cur, uint16_t raw_cur) {
+  if ((int16_t)raw_max <= 0x0600) return raw_max;
+  if (have_min && (int16_t)raw_min >= 0) {
+    if (have_cur && raw_cur > raw_min &&
+        (int16_t)raw_cur <= (int16_t)raw_max) {
+      return raw_cur;
+    }
+    return raw_max;
+  }
+  return 0x0600u;
 }
 
 inline unsigned PreferredUac1CaptureRate(const Format& f) {

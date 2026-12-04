@@ -7,6 +7,8 @@
 #include <string.h>
 
 #include "hub_config.h"
+#include "hub_coordinator.h"
+#include "diagnostics_path.h"
 #include "downmix_51.h"
 #include "isoch_result.h"
 #include "mic_packet_policy.h"
@@ -15,12 +17,14 @@
 #include "storage_gate.h"
 #include "uac_clock.h"
 #include "uac_descriptors.h"
+#include "playback_profile.h"
 #include "capture_profile.h"
 #include "uac_setup_policy.h"
 #include "boot_recovery_policy.h"
 #include "cleanup_lifecycle.h"
 #include "transfer_ownership.h"
 #include "unified_hooks.h"
+#include "guide_icons.h"
 #include "xtl.h"
 #include "xui.h"
 
@@ -43,6 +47,22 @@ uint32_t hub_sf_floatsisf(int32_t v);
 uint32_t hub_sf_floatunsisf(uint32_t u);
 int32_t hub_sf_lesf2(uint32_t a, uint32_t b);
 int32_t hub_sf_gesf2(uint32_t a, uint32_t b);
+const char* HubTranslatePathForTest(const char* path, char* out, size_t cap);
+const char* HubFormatUsbFallbackPathForTest(size_t fallback_index,
+                                            const char* filename, char* out,
+                                            size_t cap);
+int HubFormatUsbMovePairForTest(size_t fallback_index,
+                                const char* existing_name,
+                                const char* new_name, char* out_src,
+                                size_t src_cap, char* out_dst, size_t dst_cap);
+int HubFormatMassMovePairForTest(size_t root_index, const char* existing_name,
+                                 const char* new_name, char* out_src,
+                                 size_t src_cap, char* out_dst, size_t dst_cap);
+const char* HubSameDirTargetLeafForTest(const char* src_path,
+                                        const char* dst_path);
+NTSTATUS HubSelectUsbFallbackFailureStatusForTest(NTSTATUS primary_st,
+                                                  const NTSTATUS* fb_statuses,
+                                                  size_t fb_count);
 }
 
 static uint32_t f2u(float v) {
@@ -408,7 +428,8 @@ int main(void) {
     assert(uac::SelectInitialHardwareVolume(0xFE00u) == 0xFE00u);
 
     assert(uac::SelectInitialCaptureHardwareVolume(0x0064u) == 0x0064u);
-    assert(uac::SelectInitialCaptureHardwareVolume(0x0400u) == 0x0000u);
+    assert(uac::SelectInitialCaptureHardwareVolume(0x0400u) == 0x0400u);
+    assert(uac::SelectInitialCaptureHardwareVolume(0x0500u) == 0x0500u);
     assert(uac::SelectInitialCaptureHardwareVolume(0x0600u) == 0x0600u);
     assert(uac::SelectInitialCaptureHardwareVolume(0x1700u) == 0x0600u);
     assert(uac::SelectInitialCaptureHardwareVolume(0xFE00u) == 0xFE00u);
@@ -655,9 +676,12 @@ int main(void) {
     // Active playback device (HyperX) is never direct-reset.
     assert(!usb_boot::ShouldResetBootPort(0x02u, 0x00u, 1, true, true, false, 0x00, false, 0x00, 0x00));
 
-    // Official wired Xbox 360 pad already claimed by Wgc must not be reset.
+    // Official Xbox 360 pad already claimed by Wgc (interface-level OR composite parent)
+    // must never be reset even if an extra security/expansion child left saved_unrec_mask set.
     assert(!usb_boot::ShouldResetBootPort(0x01u, 0x00u, 0, false, false, true, 0x00, true, 0xFF, 0x5D));
     assert(!usb_boot::ShouldResetBootPort(0x01u, 0x00u, 0, true, false, true, 0x00, true, 0xFF, 0x5D));
+    assert(!usb_boot::ShouldResetBootPort(0x01u, 0x00u, 0, false, false, true, 0x00, false, 0x00, 0x00));
+    assert(!usb_boot::ShouldResetBootPort(0x01u, 0x00u, 0, true, false, true, 0x00, false, 0x00, 0x00));
 
     // G7 Pro (unauthenticated FF/5D, driver == NULL) alone at boot: must reset,
     // even if a title switch cleared saved_unrec_mask.
@@ -687,17 +711,18 @@ int main(void) {
     assert(!usb_boot::ShouldResetBootHubPort(0x00u, 1, false, false, false, false, false));
 
     // Descriptor-independent hub node classification (since UsbdGetDeviceDescriptor ignores node):
-    // Claimed device-level hub (driver!=NULL, ifd==NULL) -> hub candidate;
-    // Unclaimed composite node (driver==NULL, ifd==NULL, no unrec) -> NOT a hub candidate;
-    // Mass Storage (0x08) and claimed XInput (0xFF) -> NOT a hub candidate;
-    // Interface-level hub (0x09) or direct unrecognized child mask -> hub candidate;
-    // Active audio -> NEVER a hub candidate.
-    assert(usb_boot::IsExternalHubNodeCandidate(false, true, false, 0x00u, false));
+    // Interface-level hub (0x09, driver!=NULL) -> hub candidate;
+    // Claimed node with direct unrecognized child mask -> hub candidate;
+    // Claimed non-hub composite node (driver!=NULL, ifd==NULL, no unrec) -> NOT a hub candidate;
+    // Unclaimed node (driver==NULL), Mass Storage (0x08), claimed XInput (0xFF),
+    // and active audio -> NEVER a hub candidate.
+    assert(!usb_boot::IsExternalHubNodeCandidate(false, true, false, 0x00u, false));
     assert(!usb_boot::IsExternalHubNodeCandidate(false, false, false, 0x00u, false));
     assert(!usb_boot::IsExternalHubNodeCandidate(false, true, true, 0x08u, false));
     assert(!usb_boot::IsExternalHubNodeCandidate(false, true, true, 0xFFu, false));
     assert(usb_boot::IsExternalHubNodeCandidate(false, true, true, 0x09u, false));
-    assert(usb_boot::IsExternalHubNodeCandidate(false, false, false, 0x00u, true));
+    assert(!usb_boot::IsExternalHubNodeCandidate(false, false, false, 0x00u, true));
+    assert(usb_boot::IsExternalHubNodeCandidate(false, true, false, 0x00u, true));
     assert(!usb_boot::IsExternalHubNodeCandidate(true, true, false, 0x00u, true));
 
     // Hub downstream child candidate detection:
@@ -886,6 +911,525 @@ int main(void) {
     assert(hx_formats[0].supports_16000 && hx_formats[0].supports_48000);
     assert(uac::PreferredUac1CaptureRate(hx_formats[0]) == 48000u);
     assert(!uac::IsFixedUac1CaptureRate(hx_formats[0]));
+  }
+
+  // 22. Boot storage settle gate, NTP jump resilience & HDD-less USB-only routing
+  {
+    assert(strcmp(HUB_VERSION_STRING, "0.2.0") == 0);
+    struct HubBootSettleState st;
+    HubBootSettleInit(&st, 1000u, 0x82000000u);
+    // Blocked before 8000ms attach window
+    assert(HubBootSettlePoll(&st, 5000u, 0x82000000u, 8000u, 3000u, 12000u) == 0);
+    // Title switch at 8500ms resets post-title timer
+    assert(HubBootSettlePoll(&st, 8500u, 0x90000000u, 8000u, 3000u, 12000u) == 0);
+    assert(HubBootSettlePoll(&st, 11499u, 0x90000000u, 8000u, 3000u, 12000u) == 0);
+    assert(HubBootSettlePoll(&st, 11500u, 0x90000000u, 8000u, 3000u, 12000u) == 1);
+
+    // No-title-switch fallback requires 12000ms accumulated across normal polls
+    HubBootSettleInit(&st, 1000u, 0x82000000u);
+    uint32_t sim_tick = 1000u;
+    for (int step = 0; step < 5; ++step) {
+      sim_tick += 2000u;
+      assert(HubBootSettlePoll(&st, sim_tick, 0x82000000u, 8000u, 3000u, 12000u) == 0);
+    }
+    assert(HubBootSettlePoll(&st, sim_tick + 1999u, 0x82000000u, 8000u, 3000u, 12000u) == 0);
+    assert(HubBootSettlePoll(&st, sim_tick + 2000u, 0x82000000u, 8000u, 3000u, 12000u) == 1);
+
+    // NTP clock jump (+0x40000000ms forward and backward wrap) does not prematurely settle
+    HubBootSettleInit(&st, 1000u, 0x82000000u);
+    assert(HubBootSettlePoll(&st, 1000u + 0x40000000u, 0x82000000u, 8000u, 3000u, 12000u) == 0);
+    assert(st.accum_ms == 100u);
+    assert(HubBootSettlePoll(&st, 500u, 0x82000000u, 8000u, 3000u, 12000u) == 0);
+    assert(st.accum_ms == 200u);
+
+    char nt[260];
+    // Preserve DashLaunch/XeUnshackle Usb: and OnBoardMU: DOS paths directly
+    assert(HubTranslatePathForTest("Usb:\\launch.ini", nt, sizeof(nt)) != NULL);
+    assert(strcmp(nt, "Usb:\\launch.ini") == 0);
+    assert(HubTranslatePathForTest("OnBoardMU:\\usb_audio360.log", nt, sizeof(nt)) != NULL);
+    assert(strcmp(nt, "OnBoardMU:\\usb_audio360.log") == 0);
+
+    HubConfigInit(NULL, NULL);
+    HubSetHasInternalHddForTest(1);
+    assert(HubHasInternalHdd() == 1);
+    assert(HubTranslatePathForTest("HubRoot:\\usb_audio360.log", nt, sizeof(nt)) != NULL);
+    assert(strcmp(nt, "\\Device\\Harddisk0\\Partition1\\usb_audio360.log") == 0);
+
+    HubSetHasInternalHddForTest(0);
+    assert(HubHasInternalHdd() == 0);
+    assert(HubTranslatePathForTest("HubRoot:\\usb_audio360.log", nt, sizeof(nt)) != NULL);
+    assert(strcmp(nt, "\\Device\\Mass0\\usb_audio360.log") == 0);
+    assert(HubTranslatePathForTest("Game:\\usb_multi_hub.ini", nt, sizeof(nt)) != NULL);
+    assert(strcmp(nt, "\\Device\\Mass0\\usb_multi_hub.ini") == 0);
+    HubSetHasInternalHddForTest(1);
+  }
+
+  // 23. Dongle ZZZ 6.13 v6.18 Patch 4 compatibility (Speaker FU 9 = 0x00, Mic FU 10 = 0x03)
+  {
+    const uint8_t g7_v618_264[] = {
+      0x09,0x02,0x08,0x01,0x05,0x01,0x00,0x80,0xfa,0x09,0x04,0x00,0x00,0x02,0xff,0x5d,
+      0x01,0x00,0x10,0x21,0x10,0x01,0x01,0x24,0x82,0x14,0x03,0x00,0x03,0x13,0x02,0x00,
+      0x03,0x00,0x07,0x05,0x82,0x03,0x20,0x00,0x01,0x07,0x05,0x02,0x03,0x20,0x00,0x08,
+      0x09,0x04,0x01,0x00,0x02,0x03,0x00,0x00,0x00,0x09,0x21,0x10,0x01,0x00,0x01,0x22,
+      0xd6,0x00,0x07,0x05,0x84,0x03,0x40,0x00,0x01,0x07,0x05,0x04,0x03,0x40,0x00,0x05,
+      0x09,0x04,0x02,0x00,0x00,0x01,0x01,0x00,0x00,0x0a,0x24,0x01,0x00,0x01,0x47,0x00,
+      0x02,0x03,0x04,0x0c,0x24,0x02,0x01,0x01,0x01,0x06,0x02,0x03,0x00,0x00,0x00,0x0a,
+      0x24,0x06,0x09,0x01,0x01,0x00,0x00,0x00,0x00,0x09,0x24,0x03,0x03,0x02,0x04,0x04,
+      0x09,0x00,0x0c,0x24,0x02,0x02,0x02,0x04,0x03,0x01,0x00,0x00,0x00,0x00,0x09,0x24,
+      0x06,0x0a,0x02,0x01,0x03,0x00,0x00,0x09,0x24,0x03,0x04,0x01,0x01,0x01,0x0a,0x00,
+      0x09,0x04,0x03,0x00,0x00,0x01,0x02,0x00,0x00,0x09,0x04,0x03,0x01,0x01,0x01,0x02,
+      0x00,0x00,0x07,0x24,0x01,0x01,0x01,0x01,0x00,0x0b,0x24,0x02,0x01,0x02,0x02,0x10,
+      0x01,0x80,0xbb,0x00,0x09,0x05,0x03,0x09,0xc0,0x00,0x01,0x00,0x00,0x07,0x25,0x01,
+      0x00,0x00,0x00,0x00,0x09,0x04,0x04,0x00,0x00,0x01,0x02,0x00,0x00,0x09,0x04,0x04,
+      0x01,0x01,0x01,0x02,0x00,0x00,0x07,0x24,0x01,0x04,0x01,0x01,0x00,0x0b,0x24,0x02,
+      0x01,0x01,0x02,0x10,0x01,0x80,0xbb,0x00,0x09,0x05,0x83,0x09,0x60,0x00,0x01,0x00,
+      0x00,0x07,0x25,0x01,0x00,0x00,0x00,0x00
+    };
+    uac::Format formats[8];
+    size_t count = 0;
+    assert(uac::Discover(g7_v618_264, sizeof(g7_v618_264), formats, 8, &count) == uac::kOk);
+    assert(count == 2);
+
+    size_t play_idx = 99;
+    size_t cap_idx = 99;
+    assert(uac::SelectFullSpeedPlayback(formats, count, 3, &play_idx));
+    assert(play_idx == 0);
+    assert(formats[play_idx].direction == uac::kPlayback);
+    assert(formats[play_idx].control_interface == 2);
+    assert(formats[play_idx].interface_number == 3);
+    assert(formats[play_idx].alternate == 1);
+    assert(formats[play_idx].terminal == 1);
+    assert(formats[play_idx].topology_valid);
+    assert(formats[play_idx].supports_48000 && formats[play_idx].fixed_48000);
+
+    assert(uac::SelectFullSpeedCapture(formats, count, &cap_idx));
+    assert(cap_idx == 1);
+    assert(formats[cap_idx].direction == uac::kCapture);
+    assert(formats[cap_idx].control_interface == 2);
+    assert(formats[cap_idx].interface_number == 4);
+    assert(formats[cap_idx].alternate == 1);
+    assert(formats[cap_idx].terminal == 4);
+    assert(formats[cap_idx].topology_valid);
+    assert(formats[cap_idx].supports_48000 && formats[cap_idx].fixed_48000);
+
+    uac::PlaybackFeatureUnit play_fus[uac::kMaxPlaybackFeatureUnits];
+    unsigned play_fu_count = uac::FindPlaybackFeatureUnits(
+        g7_v618_264, sizeof(g7_v618_264), 2, 1, 1, play_fus,
+        uac::kMaxPlaybackFeatureUnits);
+    assert(play_fu_count == 0);
+
+    uac::PlaybackFeatureUnit cap_fus[uac::kMaxCaptureFeatureUnits];
+    unsigned cap_fu_count = uac::FindCaptureFeatureUnits(
+        g7_v618_264, sizeof(g7_v618_264), 2, 1, 4, cap_fus,
+        uac::kMaxCaptureFeatureUnits);
+    assert(cap_fu_count == 1);
+    assert(cap_fus[0].id == 10);
+    assert(cap_fus[0].mute_mask == 0x01);
+    assert(cap_fus[0].volume_mask == 0x01);
+
+    // Software volume attenuation curve and settings work without playback FU
+    LONG packed = audio_settings::kDefault;
+    packed = audio_settings::Set(packed, audio_settings::Volume, 50);
+    assert(audio_settings::Get(packed, audio_settings::Volume) == 50);
+    float gain50 = hub_powf_bits(10.0f, ((float)50 - 100.0f) * 0.03f);
+    assert(fabsf(gain50 - powf(10.0f, -1.5f)) < 1e-4f);
+    float gain100 = hub_powf_bits(10.0f, ((float)100 - 100.0f) * 0.03f);
+    assert(fabsf(gain100 - 1.0f) < 1e-5f);
+  }
+
+  // 24. Symlink-free NT path translation, log/settings resolution & Mass0..2 MoveFile pair
+  {
+    char nt[260];
+    assert(HubTranslatePathForTest("\\Device\\Mass0\\Plugins\\usb_audio360.log", nt, sizeof(nt)) != NULL);
+    assert(strcmp(nt, "\\Device\\Mass0\\Plugins\\usb_audio360.log") == 0);
+    assert(HubTranslatePathForTest("\\Device\\Harddisk0\\Partition1\\Plugins\\usb_audio360.log", nt, sizeof(nt)) != NULL);
+    assert(strcmp(nt, "\\Device\\Harddisk0\\Partition1\\Plugins\\usb_audio360.log") == 0);
+    assert(HubTranslatePathForTest("Usb0:\\usb_audio360.log", nt, sizeof(nt)) != NULL);
+    assert(strcmp(nt, "\\Device\\Mass0\\usb_audio360.log") == 0);
+    assert(HubTranslatePathForTest("Usb1:\\Plugins\\usb_audio360.log", nt, sizeof(nt)) != NULL);
+    assert(strcmp(nt, "\\Device\\Mass1\\Plugins\\usb_audio360.log") == 0);
+    assert(HubTranslatePathForTest("Usb2:\\Plugins\\usb_audio360.log", nt, sizeof(nt)) != NULL);
+    assert(strcmp(nt, "\\Device\\Mass2\\Plugins\\usb_audio360.log") == 0);
+    assert(HubTranslatePathForTest("Usb3:\\Plugins\\usb_audio360.log", nt, sizeof(nt)) != NULL);
+    assert(strcmp(nt, "\\Device\\Mass3\\Plugins\\usb_audio360.log") == 0);
+    assert(HubTranslatePathForTest("Hdd:\\Plugins\\usb_audio360.log", nt, sizeof(nt)) != NULL);
+    assert(strcmp(nt, "\\Device\\Harddisk0\\Partition1\\Plugins\\usb_audio360.log") == 0);
+
+    char log_path[260];
+    char ini_path[260];
+    assert(DiagnosticsFormatLogPath("\\Device\\Mass0\\USB_MULTI_HUB_X360.xex", true, log_path, sizeof(log_path)));
+    assert(strcmp(log_path, "\\Device\\Mass0\\usb_audio360.log") == 0);
+    assert(DiagnosticsDeriveSettingsPath(log_path, true, ini_path, sizeof(ini_path)));
+    assert(strcmp(ini_path, "\\Device\\Mass0\\usb_audio360.ini") == 0);
+
+    assert(DiagnosticsFormatLogPath("\\Device\\Mass0\\Plugins\\USB_MULTI_HUB_X360.xex", true, log_path, sizeof(log_path)));
+    assert(strcmp(log_path, "\\Device\\Mass0\\Plugins\\usb_audio360.log") == 0);
+    assert(DiagnosticsDeriveSettingsPath(log_path, true, ini_path, sizeof(ini_path)));
+    assert(strcmp(ini_path, "\\Device\\Mass0\\Plugins\\usb_audio360.ini") == 0);
+
+    assert(DiagnosticsFormatLogPath("\\Device\\Harddisk0\\Partition1\\Plugins\\USB_MULTI_HUB_X360.xex", true, log_path, sizeof(log_path)));
+    assert(strcmp(log_path, "\\Device\\Harddisk0\\Partition1\\Plugins\\usb_audio360.log") == 0);
+    assert(DiagnosticsDeriveSettingsPath(log_path, true, ini_path, sizeof(ini_path)));
+    assert(strcmp(ini_path, "\\Device\\Harddisk0\\Partition1\\Plugins\\usb_audio360.ini") == 0);
+
+    assert(DiagnosticsFormatLogPath("\\Device\\Mass0", false, log_path, sizeof(log_path)));
+    assert(strcmp(log_path, "\\Device\\Mass0\\usb_audio360.log") == 0);
+    assert(DiagnosticsFormatLogPath("\\Device\\Mass2\\Plugins", false, log_path, sizeof(log_path)));
+    assert(strcmp(log_path, "\\Device\\Mass2\\Plugins\\usb_audio360.log") == 0);
+    assert(DiagnosticsFormatLogPath("Usb:\\Plugins\\USB_MULTI_HUB_X360.xex", true, log_path, sizeof(log_path)));
+    assert(strcmp(log_path, "Usb:\\Plugins\\usb_audio360.log") == 0);
+    assert(DiagnosticsDeriveSettingsPath(log_path, true, ini_path, sizeof(ini_path)));
+    assert(strcmp(ini_path, "Usb:\\Plugins\\usb_audio360.ini") == 0);
+
+    assert(!DiagnosticsFormatLogPath("\\Device\\", false, log_path, sizeof(log_path)));
+    assert(!DiagnosticsFormatLogPath("\\Device\\Mass0", true, log_path, sizeof(log_path)));
+    assert(!DiagnosticsDeriveSettingsPath(log_path, false, ini_path, sizeof(ini_path)));
+
+    // Ensure MoveFileA Usb:\ fallback maps both src and dst to the exact same Mass0/1/2 volume
+    char mv_src[260], mv_dst[260];
+    assert(HubFormatMassMovePairForTest(0, "Usb:\\Plugins\\usb_audio360.log", "Usb:\\Plugins\\usb_audio360.log.old", mv_src, sizeof(mv_src), mv_dst, sizeof(mv_dst)));
+    assert(strcmp(mv_src, "\\Device\\Mass0\\Plugins\\usb_audio360.log") == 0);
+    assert(strcmp(mv_dst, "\\Device\\Mass0\\Plugins\\usb_audio360.log.old") == 0);
+    assert(HubFormatMassMovePairForTest(1, "Usb:\\usb_audio360.log", "Usb:\\usb_audio360.log.old", mv_src, sizeof(mv_src), mv_dst, sizeof(mv_dst)));
+    assert(strcmp(mv_src, "\\Device\\Mass1\\usb_audio360.log") == 0);
+    assert(strcmp(mv_dst, "\\Device\\Mass1\\usb_audio360.log.old") == 0);
+    assert(HubFormatMassMovePairForTest(2, "Usb:\\usb_audio360.log", "Usb:\\usb_audio360.log.old", mv_src, sizeof(mv_src), mv_dst, sizeof(mv_dst)));
+    assert(strcmp(mv_src, "\\Device\\Mass2\\usb_audio360.log") == 0);
+    assert(strcmp(mv_dst, "\\Device\\Mass2\\usb_audio360.log.old") == 0);
+    assert(HubFormatMassMovePairForTest(3, "Usb:\\usb_audio360.log", "Usb:\\usb_audio360.log.old", mv_src, sizeof(mv_src), mv_dst, sizeof(mv_dst)));
+    assert(strcmp(mv_src, "\\Device\\Mass3\\usb_audio360.log") == 0);
+    assert(strcmp(mv_dst, "\\Device\\Mass3\\usb_audio360.log.old") == 0);
+    assert(!HubFormatMassMovePairForTest(4, "Usb:\\usb_audio360.log", "Usb:\\usb_audio360.log.old", mv_src, sizeof(mv_src), mv_dst, sizeof(mv_dst)));
+
+    const char* leaf = HubSameDirTargetLeafForTest(
+        "\\Device\\Mass0\\Plugins\\usb_audio360.log",
+        "\\device\\mass0\\plugins\\usb_audio360.log.old");
+    assert(leaf != NULL && strcmp(leaf, "usb_audio360.log.old") == 0);
+    assert(HubSameDirTargetLeafForTest(
+        "\\Device\\Mass0\\usb_audio360.log",
+        "\\Device\\Mass0\\Plugins\\usb_audio360.log.old") == NULL);
+  }
+
+  // 25. Beta 18 FullDllName UTF-16 extraction, kernel/DOS prefixes, Usb:\ fallback chain & safe .ini derivation
+  {
+    auto to_u16 = [](const char* ascii, uint16_t* out, size_t max_words, bool add_trailing_nul) -> size_t {
+      size_t n = strlen(ascii);
+      assert(n + (add_trailing_nul ? 1u : 0u) <= max_words);
+      for (size_t i = 0; i < n; ++i) out[i] = (uint16_t)(unsigned char)ascii[i];
+      if (add_trailing_nul) {
+        out[n] = 0;
+        return (n + 1u) * 2u;
+      }
+      return n * 2u;
+    };
+
+    uint16_t wbuf[260];
+    char extracted[260];
+    char dir_out[260];
+    char log_out[260];
+    char ini_out[260];
+    char nt[260];
+    char mv_src[260];
+    char mv_dst[260];
+
+    const char* valid_paths[] = {
+        "\\Device\\Harddisk0\\Partition1\\Plugins\\USB_MULTI_HUB_X360.xex",
+        "\\??\\Hdd:\\Plugins\\USB_MULTI_HUB_X360.xex",
+        "\\System??\\Usb:\\Plugins\\USB_MULTI_HUB_X360.xex",
+        "\\device\\mass0\\Plugins\\USB_MULTI_HUB_X360.xex",
+        "\\system??\\usb:\\Plugins\\USB_MULTI_HUB_X360.xex",
+    };
+    const char* expect_dirs[] = {
+        "\\Device\\Harddisk0\\Partition1\\Plugins",
+        "\\??\\Hdd:\\Plugins",
+        "\\System??\\Usb:\\Plugins",
+        "\\device\\mass0\\Plugins",
+        "\\system??\\usb:\\Plugins",
+    };
+    const char* expect_logs[] = {
+        "\\Device\\Harddisk0\\Partition1\\Plugins\\usb_audio360.log",
+        "\\??\\Hdd:\\Plugins\\usb_audio360.log",
+        "\\System??\\Usb:\\Plugins\\usb_audio360.log",
+        "\\device\\mass0\\Plugins\\usb_audio360.log",
+        "\\system??\\usb:\\Plugins\\usb_audio360.log",
+    };
+    const char* expect_inis[] = {
+        "\\Device\\Harddisk0\\Partition1\\Plugins\\usb_audio360.ini",
+        "\\??\\Hdd:\\Plugins\\usb_audio360.ini",
+        "\\System??\\Usb:\\Plugins\\usb_audio360.ini",
+        "\\device\\mass0\\Plugins\\usb_audio360.ini",
+        "\\system??\\usb:\\Plugins\\usb_audio360.ini",
+    };
+
+    for (size_t i = 0; i < sizeof(valid_paths) / sizeof(valid_paths[0]); ++i) {
+      size_t bytes = to_u16(valid_paths[i], wbuf, 260, (i & 1u) != 0);
+      assert(DiagnosticsExtractUtf16Path(wbuf, bytes, extracted, sizeof(extracted)));
+      assert(strcmp(extracted, valid_paths[i]) == 0);
+      assert(DiagnosticsIsAbsoluteKernelOrDrivePath(extracted));
+      assert(DiagnosticsExtractPluginDir(extracted, dir_out, sizeof(dir_out)));
+      assert(strcmp(dir_out, expect_dirs[i]) == 0);
+      assert(DiagnosticsFormatLogPath(extracted, true, log_out, sizeof(log_out)));
+      assert(strcmp(log_out, expect_logs[i]) == 0);
+      assert(DiagnosticsDeriveSettingsPath(log_out, true, ini_out, sizeof(ini_out)));
+      assert(strcmp(ini_out, expect_inis[i]) == 0);
+    }
+
+    // Trailing NUL inside byte_len stops cleanly even if garbage follows the NUL.
+    size_t nul_bytes = to_u16("\\??\\Usb:\\Plugins\\USB_MULTI_HUB_X360.xex", wbuf, 260, true);
+    wbuf[nul_bytes / 2u] = 0x0007u;
+    assert(DiagnosticsExtractUtf16Path(wbuf, nul_bytes + 2u, extracted, sizeof(extracted)));
+    assert(strcmp(extracted, "\\??\\Usb:\\Plugins\\USB_MULTI_HUB_X360.xex") == 0);
+
+    // Reject empty/NUL-only, odd byte_len, control char (< 0x20), and > 0x7E.
+    wbuf[0] = 0;
+    assert(!DiagnosticsExtractUtf16Path(wbuf, 2u, extracted, sizeof(extracted)));
+    assert(!DiagnosticsExtractUtf16Path(wbuf, 3u, extracted, sizeof(extracted)));
+    to_u16("Usb:\\Plugins\\bad.xex", wbuf, 260, false);
+    wbuf[4] = 0x0007u;
+    assert(!DiagnosticsExtractUtf16Path(wbuf, 40u, extracted, sizeof(extracted)));
+    wbuf[4] = 0x00FFu;
+    assert(!DiagnosticsExtractUtf16Path(wbuf, 40u, extracted, sizeof(extracted)));
+
+    // Volume-root protection when has_filename=true and dir formatting when has_filename=false.
+    assert(!DiagnosticsFormatLogPath("\\Device\\Harddisk0\\Partition1", true, log_out, sizeof(log_out)));
+    assert(!DiagnosticsFormatLogPath("\\??\\Usb:", true, log_out, sizeof(log_out)));
+    assert(!DiagnosticsFormatLogPath("\\System??\\Usb:", true, log_out, sizeof(log_out)));
+    assert(!DiagnosticsFormatLogPath("Usb:", true, log_out, sizeof(log_out)));
+    assert(DiagnosticsFormatLogPath("\\??\\Usb:", false, log_out, sizeof(log_out)));
+    assert(strcmp(log_out, "\\??\\Usb:\\usb_audio360.log") == 0);
+    assert(DiagnosticsFormatLogPath("\\System??\\Usb:\\Plugins", false, log_out, sizeof(log_out)));
+    assert(strcmp(log_out, "\\System??\\Usb:\\Plugins\\usb_audio360.log") == 0);
+
+    // Strictly reject relative / title-relative paths in FormatLogPath & DeriveSettingsPath.
+    assert(!DiagnosticsFormatLogPath("usb_audio360.log", true, log_out, sizeof(log_out)));
+    assert(!DiagnosticsFormatLogPath("Plugins\\usb_audio360.log", false, log_out, sizeof(log_out)));
+    assert(!DiagnosticsDeriveSettingsPath("usb_audio360.log", true, ini_out, sizeof(ini_out)));
+    assert(!DiagnosticsDeriveSettingsPath("Plugins\\usb_audio360.log", true, ini_out, sizeof(ini_out)));
+    assert(!DiagnosticsDeriveSettingsPath("\\usb_audio360.log", true, ini_out, sizeof(ini_out)));
+    assert(!DiagnosticsDeriveSettingsPath("Usb:\\Plugins\\usb_audio360.log", false, ini_out, sizeof(ini_out)));
+
+    // Verify full 6-entry Usb:\ fallback order and same-root MoveFileA pairs.
+    const char* expect_fb[6] = {
+        "\\System??\\Usb:\\Plugins\\usb_audio360.log",
+        "\\??\\Usb:\\Plugins\\usb_audio360.log",
+        "\\Device\\Mass0\\Plugins\\usb_audio360.log",
+        "\\Device\\Mass1\\Plugins\\usb_audio360.log",
+        "\\Device\\Mass2\\Plugins\\usb_audio360.log",
+        "\\Device\\Mass3\\Plugins\\usb_audio360.log",
+    };
+    const char* expect_fb_old[6] = {
+        "\\System??\\Usb:\\Plugins\\usb_audio360.log.old",
+        "\\??\\Usb:\\Plugins\\usb_audio360.log.old",
+        "\\Device\\Mass0\\Plugins\\usb_audio360.log.old",
+        "\\Device\\Mass1\\Plugins\\usb_audio360.log.old",
+        "\\Device\\Mass2\\Plugins\\usb_audio360.log.old",
+        "\\Device\\Mass3\\Plugins\\usb_audio360.log.old",
+    };
+    for (size_t i = 0; i < 6; ++i) {
+      assert(HubFormatUsbFallbackPathForTest(i, "Usb:\\Plugins\\usb_audio360.log", nt, sizeof(nt)) != NULL);
+      assert(strcmp(nt, expect_fb[i]) == 0);
+      assert(HubFormatUsbMovePairForTest(i, "Usb:\\Plugins\\usb_audio360.log", "Usb:\\Plugins\\usb_audio360.log.old", mv_src, sizeof(mv_src), mv_dst, sizeof(mv_dst)));
+      assert(strcmp(mv_src, expect_fb[i]) == 0);
+      assert(strcmp(mv_dst, expect_fb_old[i]) == 0);
+    }
+    assert(HubFormatUsbFallbackPathForTest(6, "Usb:\\Plugins\\usb_audio360.log", nt, sizeof(nt)) == NULL);
+    assert(!HubFormatUsbMovePairForTest(6, "Usb:\\Plugins\\usb_audio360.log", "Usb:\\Plugins\\usb_audio360.log.old", mv_src, sizeof(mv_src), mv_dst, sizeof(mv_dst)));
+    assert(HubGetLastNtStatus() == 0);
+
+    // Strip \??\ prefix cleanly when translating / deriving Usb fallback paths, and preserve STATUS_OBJECT_NAME_NOT_FOUND
+    assert(HubTranslatePathForTest("\\??\\Hdd:\\Plugins\\usb_audio360.log", nt, sizeof(nt)) != NULL);
+    assert(strcmp(nt, "\\Device\\Harddisk0\\Partition1\\Plugins\\usb_audio360.log") == 0);
+    assert(HubTranslatePathForTest("\\??\\Usb0:\\Plugins\\usb_audio360.log", nt, sizeof(nt)) != NULL);
+    assert(strcmp(nt, "\\Device\\Mass0\\Plugins\\usb_audio360.log") == 0);
+    assert(HubTranslatePathForTest("\\??\\Usb:\\Plugins\\usb_audio360.log", nt, sizeof(nt)) != NULL);
+    assert(strcmp(nt, "Usb:\\Plugins\\usb_audio360.log") == 0);
+    assert(HubFormatUsbFallbackPathForTest(2, "\\??\\Usb:\\Plugins\\usb_audio360.ini", nt, sizeof(nt)) != NULL);
+    assert(strcmp(nt, "\\Device\\Mass0\\Plugins\\usb_audio360.ini") == 0);
+    assert(HubFormatUsbFallbackPathForTest(2, "\\System??\\Usb:\\Plugins\\usb_audio360.ini", nt, sizeof(nt)) != NULL);
+    assert(strcmp(nt, "\\Device\\Mass0\\Plugins\\usb_audio360.ini") == 0);
+
+    const NTSTATUS fb_one_stick[6] = {
+        (NTSTATUS)0xC000003AL, (NTSTATUS)0xC000003AL, (NTSTATUS)0xC0000034L,
+        (NTSTATUS)0xC000003AL, (NTSTATUS)0xC000003AL, (NTSTATUS)0xC000003AL,
+    };
+    assert(HubSelectUsbFallbackFailureStatusForTest((NTSTATUS)0xC000003AL, fb_one_stick, 6) == (NTSTATUS)0xC0000034L);
+
+    const NTSTATUS fb_all_missing[6] = {
+        (NTSTATUS)0xC000003AL, (NTSTATUS)0xC000003AL, (NTSTATUS)0xC000003AL,
+        (NTSTATUS)0xC000003AL, (NTSTATUS)0xC000003AL, (NTSTATUS)0xC000003AL,
+    };
+    assert(HubSelectUsbFallbackFailureStatusForTest((NTSTATUS)0xC0000022L, fb_all_missing, 6) == (NTSTATUS)0xC0000022L);
+  }
+
+  // 26. Unified UI quiet-window storage gate + kGuideVolumeMutedPng invariants
+  {
+    StorageUiDeferState ui = {0, 0, false, false};
+    bool forced = false;
+
+    // Never active -> allow I/O
+    assert(!StorageShouldDeferForUi(&ui, false, 100u, &forced));
+    assert(!forced);
+
+    // Active (even Guide-only) -> defer until 600,000 ms
+    assert(StorageShouldDeferForUi(&ui, true, 1000u, &forced));
+    assert(!forced);
+    assert(StorageShouldDeferForUi(&ui, true, 5000u, &forced));
+    assert(!forced);
+    assert(StorageShouldDeferForUi(&ui, true, 600999u, &forced));
+    assert(!forced);
+
+    // Guide closes at t=60100 (via fresh cycle): enforce 500 ms quiet window
+    StorageUiDeferState qw = {0, 0, false, false};
+    assert(StorageShouldDeferForUi(&qw, true, 59000u, &forced));
+    assert(StorageShouldDeferForUi(&qw, true, 60000u, &forced));
+    assert(StorageShouldDeferForUi(&qw, false, 60000u, &forced));
+    assert(StorageShouldDeferForUi(&qw, false, 60100u, &forced));
+    assert(StorageShouldDeferForUi(&qw, false, 60499u, &forced));
+    assert(!StorageShouldDeferForUi(&qw, false, 60500u, &forced));
+
+    // Tick wraparound safety across 0xFFFFFFFF -> 0x00000100
+    StorageUiDeferState wrap = {0, 0, false, false};
+    assert(StorageShouldDeferForUi(&wrap, true, 0u, &forced));
+    assert(StorageShouldDeferForUi(&wrap, false, 100u, &forced));
+    assert(!StorageShouldDeferForUi(&wrap, false, 500u, &forced));
+    assert(StorageShouldDeferForUi(&wrap, true, 0xFFFFFF00u, &forced));
+    assert(StorageShouldDeferForUi(&wrap, false, 0xFFFFFF00u, &forced));
+    assert(StorageShouldDeferForUi(&wrap, false, 0xFFFFFF00u + 499u, &forced));
+    assert(!StorageShouldDeferForUi(&wrap, false, 0xFFFFFF00u + 500u, &forced));
+
+    // Stuck-UI escape hatch >= 600,000 ms and clean reset on release
+    StorageUiDeferState stuck = {0, 0, false, false};
+    assert(StorageShouldDeferForUi(&stuck, true, 1000u, &forced));
+    assert(!forced);
+    assert(!StorageShouldDeferForUi(&stuck, true, 601000u, &forced));
+    assert(forced);
+    // Closing resets active latch cleanly, then runs 500 ms quiet window
+    assert(StorageShouldDeferForUi(&stuck, false, 601100u, &forced));
+    assert(!forced);
+    assert(!StorageShouldDeferForUi(&stuck, false, 601600u, &forced));
+    assert(!forced);
+    assert(StorageShouldDeferForUi(&stuck, true, 602000u, &forced));
+    assert(!forced);
+
+    // kGuideVolumeMutedPng 32x32 8-bit RGBA PNG magic, IHDR, and IEND checks
+    const size_t png_len = sizeof(kGuideVolumeMutedPng);
+    assert(png_len > 100u && png_len < 1024u);
+    const BYTE magic[8] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+    assert(memcmp(kGuideVolumeMutedPng, magic, 8) == 0);
+    // IHDR length (13) at +8..+11, "IHDR" at +12..+15, width=32 (+16..19), height=32 (+20..23), bit=8 (+24), colortype=6 (+25)
+    assert(kGuideVolumeMutedPng[12] == 'I' && kGuideVolumeMutedPng[13] == 'H' &&
+           kGuideVolumeMutedPng[14] == 'D' && kGuideVolumeMutedPng[15] == 'R');
+    assert(kGuideVolumeMutedPng[19] == 32 && kGuideVolumeMutedPng[23] == 32);
+    assert(kGuideVolumeMutedPng[24] == 8 && kGuideVolumeMutedPng[25] == 6);
+    const BYTE iend[12] = {0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82};
+    assert(memcmp(kGuideVolumeMutedPng + png_len - 12u, iend, 12) == 0);
+  }
+
+  // 27. Official pad safety, RearmSchedule under boot delay, & shared boot rescan flag
+  {
+    // 1) Official Xbox 360 Controller composite node (primary_if_claimed=true,
+    // has_if_desc=false, saved_unrec_mask=0x01u from security child):
+    assert(!usb_boot::IsExternalHubNodeCandidate(false, true, false, 0x00u, false));
+    assert(!usb_boot::ShouldResetBootPort(0x01u, 0x00u, 0, false, false, true, 0x00u, false, 0x00u, 0x00u));
+    assert(!usb_boot::ShouldResetBootPort(0x01u, 0x00u, 0, true, false, true, 0x00u, false, 0x00u, 0x00u));
+
+    // 2) Claimed vs unclaimed hub with saved unrecognized child mask:
+    assert(usb_boot::IsExternalHubNodeCandidate(false, true, false, 0x00u, true));
+    assert(!usb_boot::IsExternalHubNodeCandidate(false, false, false, 0x00u, true));
+
+    // 3) RearmSchedule normal removal:
+    usb_transport::RearmSchedule sched = {0u, 0u, 0u, false};
+    sched.Reset(1000u);
+    assert(sched.Poll(1999u, 1000u, 250u, 5000u) == usb_transport::kRearmWait);
+    assert(sched.Poll(2000u, 1000u, 250u, 5000u) == usb_transport::kRearmTryNow);
+    assert(sched.Poll(2249u, 1000u, 250u, 5000u) == usb_transport::kRearmWait);
+    assert(sched.Poll(2250u, 1000u, 250u, 5000u) == usb_transport::kRearmTryNow);
+
+    // 4) RearmSchedule Boot D exact reproduction (removed_at=1762072826u, first poll +32,351ms):
+    usb_transport::RearmSchedule boot_d = {0u, 0u, 0u, false};
+    boot_d.Reset(1762072826u);
+    assert(boot_d.Poll(1762105177u, 1000u, 250u, 5000u) == usb_transport::kRearmTryNow);
+    assert(boot_d.Poll(1762105177u + 249u, 1000u, 250u, 5000u) == usb_transport::kRearmWait);
+    assert(boot_d.Poll(1762105177u + 250u, 1000u, 250u, 5000u) == usb_transport::kRearmTryNow);
+    assert(boot_d.Poll(1762105177u + 5000u, 1000u, 250u, 5000u) == usb_transport::kRearmDeadlineExpired);
+
+    // 5) 32-bit unsigned wraparound across 0xFFFFFF00u -> 0x00000400u:
+    usb_transport::RearmSchedule wrap = {0u, 0u, 0u, false};
+    wrap.Reset(0xFFFFFF00u);
+    assert(wrap.Poll(0xFFFFFF00u + 999u, 1000u, 250u, 5000u) == usb_transport::kRearmWait);
+    assert(wrap.Poll(0x00000300u, 1000u, 250u, 5000u) == usb_transport::kRearmTryNow);
+    assert(wrap.Poll(0x00000300u + 250u, 1000u, 250u, 5000u) == usb_transport::kRearmTryNow);
+    assert(wrap.Poll(0x00000300u + 5000u, 1000u, 250u, 5000u) == usb_transport::kRearmDeadlineExpired);
+
+    // 6) Shared boot unrecognized-port rescan coordinator flag:
+    HubCoordinatorInit();
+    HubResetBootUnrecRescanForTest();
+    assert(!HubDidBootUnrecRescanComplete());
+    HubNoteBootUnrecRescanCompleted();
+    assert(HubDidBootUnrecRescanComplete());
+    HubCoordinatorInit();
+    assert(HubDidBootUnrecRescanComplete());
+    HubResetBootUnrecRescanForTest();
+    assert(!HubDidBootUnrecRescanComplete());
+  }
+
+  // 28. XAdapter boot-grab gating & Capture Feature Unit volume range policy
+  {
+    // 1) HubShouldRunXAdapterBootGrab combinations:
+    // AudioWorker handles boot rescan whenever EnableUsbAudio=1:
+    assert(!HubShouldRunXAdapterBootGrab(1, 0, 1, 1, 0));
+    assert(!HubShouldRunXAdapterBootGrab(1, 0, 1, 0, 1));
+    assert(!HubShouldRunXAdapterBootGrab(1, 0, 1, 0, 0));
+    // EnableUsbAudio=0 without firmware or without unrecognized device -> skip:
+    assert(!HubShouldRunXAdapterBootGrab(0, 0, 1, 0, 0));
+    assert(!HubShouldRunXAdapterBootGrab(0, 0, 0, 1, 0));
+    // EnableUsbAudio=0 + firmware present + unrecognized device + not done -> run:
+    assert(HubShouldRunXAdapterBootGrab(0, 0, 1, 1, 0));
+    assert(HubShouldRunXAdapterBootGrab(0, 0, 1, 0, 1));
+    // Already completed -> skip:
+    assert(!HubShouldRunXAdapterBootGrab(0, 1, 1, 1, 1));
+
+    // 2) SelectInitialCaptureHardwareVolumeRange:
+    // G7 Pro (0..0x0064) -> 0x0064:
+    assert(uac::SelectInitialCaptureHardwareVolumeRange(
+               true, 0x0000u, 0x0064u, true, 0x0032u) == 0x0064u);
+    // HyperX 41.03 unsigned scale (0..0x0500, cur=0x0400) -> 0x0500:
+    assert(uac::SelectInitialCaptureHardwareVolumeRange(
+               true, 0x0000u, 0x0500u, true, 0x0400u) == 0x0500u);
+    // HyperX 41.03 signed dB scale (-32 dB..+5 dB) -> 0x0500:
+    assert(uac::SelectInitialCaptureHardwareVolumeRange(
+               true, 0xE000u, 0x0500u, true, 0x0000u) == 0x0500u);
+    // Signed +24 dB preamp (-32 dB..+24 dB) -> capped at +6 dB (0x0600):
+    assert(uac::SelectInitialCaptureHardwareVolumeRange(
+               true, 0xE000u, 0x1800u, true, 0x0000u) == 0x0600u);
+    // Wide unsigned vendor scale (0..0x1000, cur=0x0800) -> preserves 0x0800:
+    assert(uac::SelectInitialCaptureHardwareVolumeRange(
+               true, 0x0000u, 0x1000u, true, 0x0800u) == 0x0800u);
+    // Wide unsigned vendor scale (0..0x1000, cur=0x0000 == min) -> 0x1000:
+    assert(uac::SelectInitialCaptureHardwareVolumeRange(
+               true, 0x0000u, 0x1000u, true, 0x0000u) == 0x1000u);
+  }
+
+  // 29. Tier 3 OHCI boot recovery gating on empty USB vs unrecognized devices/hubs
+  {
+    // Empty external USB ports (0 unrec_entries, no saved mask, no saved hub) -> skip Tier 3:
+    assert(!usb_boot::ShouldRunTier3OhciScan(0u, false, false));
+
+    // Any unrecognized entry, saved root-hub mask, or saved hub entry -> run Tier 3:
+    assert(usb_boot::ShouldRunTier3OhciScan(1u, false, false));
+    assert(usb_boot::ShouldRunTier3OhciScan(20u, false, false));
+    assert(usb_boot::ShouldRunTier3OhciScan(0u, true, false));
+    assert(usb_boot::ShouldRunTier3OhciScan(0u, false, true));
+    assert(usb_boot::ShouldRunTier3OhciScan(0u, true, true));
+    assert(usb_boot::ShouldRunTier3OhciScan(1u, true, true));
+
+    // Combined policy: empty USB console with only internal claimed RF/pad node skips Tier 3,
+    // while G7 Pro / composite hub in K_UNRECOGNIZED or saved masks preserves full recovery.
+    assert(!usb_boot::ShouldRunTier3OhciScan(0u, false, false));
+    assert(!usb_boot::ShouldResetBootPort(0x00u, 0x00u, 0, false, false, true, 0x00u, false, 0x00u, 0x00u));
+    assert(usb_boot::ShouldRunTier3OhciScan(0u, true, true));
+    assert(usb_boot::ShouldResetBootPort(0x04u, 0x00u, 2, false, false, false, 0x00u, true, 0xFFu, 0x5Du));
+    assert(usb_boot::ShouldResetBootHubPort(0x00u, 1, false, false, false, true, true));
   }
   printf("ALL_HOST_TESTS_PASSED\n");
   return 0;

@@ -222,7 +222,6 @@ void KeInitializeEvent(PVOID event_obj, DWORD type, DWORD initial_state);
 NTSTATUS KeSetEvent(PVOID event_obj, int increment, BOOL wait);
 NTSTATUS NtResumeThread(HANDLE handle, PDWORD suspend_count);
 NTSTATUS NtClose(HANDLE handle);
-NTSTATUS ObCreateSymbolicLink(PANSI_STRING link_name, PANSI_STRING dev_path);
 void RtlInitAnsiString(PANSI_STRING dest, LPCSTR src);
 void RtlInitUnicodeString(PUNICODE_STRING dest, LPCWSTR src);
 void RtlInitializeCriticalSection(PRTL_CRITICAL_SECTION cs);
@@ -279,6 +278,7 @@ NTSTATUS HubNtCreateFile(PHANDLE handle_out, DWORD desired_access,
                          PVOID allocation_size, DWORD file_attributes,
                          DWORD share_access, DWORD create_disposition,
                          DWORD create_options);
+DWORD HubGetLastNtStatus(void);
 
 // Win32 / XTL compatibility shims implemented in src/compat/xtl_compat.cpp
 void XapiThreadStartup(void (*start_routine)(void*), void* start_context);

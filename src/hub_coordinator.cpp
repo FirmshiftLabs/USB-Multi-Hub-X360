@@ -7,16 +7,21 @@ static CRITICAL_SECTION g_boot_usb_lock;
 static CRITICAL_SECTION g_xam_bind_lock;
 static LONG g_coord_init = 0;
 static volatile LONG g_hub_unloading = 0;
+static volatile LONG g_boot_unrec_rescan_done = 0;
 
 void HubCoordinatorInit(void) {
   InterlockedExchange(&g_hub_unloading, 0);
   if (InterlockedCompareExchange(&g_coord_init, 1, 0) == 0) {
     InitializeCriticalSection(&g_boot_usb_lock);
     InitializeCriticalSection(&g_xam_bind_lock);
+    InterlockedExchange(&g_boot_unrec_rescan_done, 0);
   }
 }
 
-void HubCoordinatorShutdown(void) { InterlockedExchange(&g_hub_unloading, 1); }
+void HubCoordinatorShutdown(void) {
+  InterlockedExchange(&g_hub_unloading, 1);
+  InterlockedExchange(&g_boot_unrec_rescan_done, 0);
+}
 
 void HubBootUsbLock(void) {
   HubCoordinatorInit();
@@ -56,3 +61,17 @@ void HubSetUnloading(int unloading) {
 }
 
 int HubIsUnloading(void) { return g_hub_unloading != 0; }
+
+void HubNoteBootUnrecRescanCompleted(void) {
+  InterlockedExchange(&g_boot_unrec_rescan_done, 1);
+}
+
+int HubDidBootUnrecRescanComplete(void) {
+  return InterlockedCompareExchange(&g_boot_unrec_rescan_done, 0, 0) != 0;
+}
+
+#ifdef HUB_HOST_BUILD
+void HubResetBootUnrecRescanForTest(void) {
+  InterlockedExchange(&g_boot_unrec_rescan_done, 0);
+}
+#endif

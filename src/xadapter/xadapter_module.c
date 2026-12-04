@@ -134,7 +134,7 @@ struct usbd_api usbd;
 static const u8 *(*pUsbdGetDeviceDescriptor)(void *node);
 static void (*pResetAllUnrecognized)(void *context); /* ord 890, optional */
 static HANDLE *pExecutableModule;                     /* ord 403, optional */
-static u8 g_rescan_ctx[RESCAN_CTX_SIZE] __attribute__((aligned(16)));
+static u8 *g_rescan_ctx;                              /* 4 KB-aligned in 0x8xxxxxxx pool */
 static void (*pXexUnloadAndExit)(HANDLE module); /* XexUnloadImageAndExitThread, ord 418 */
 static HANDLE g_self;                            /* our own module handle */
 static volatile int g_xinput_ready;
@@ -626,6 +626,9 @@ static u8 *load_firmware(const char *name, u32 *len, bool *logged_once)
 
 	/* 2. Drive roots and standard Apps\xadapter folders */
 	for (unsigned int i = 0; i < ARRAY_SIZE(firmware_roots); i++) {
+		if (!HubHasInternalHdd() &&
+		    memcmp(firmware_roots[i], "\\Device\\Harddisk0\\Partition1", 28) == 0)
+			continue;
 		if ((fw = try_fw_dir(firmware_roots[i], NULL, name, len, logged)))
 			return fw;
 		if ((fw = try_fw_dir(firmware_roots[i], "Apps\\xadapter\\", name, len, logged)))
@@ -948,13 +951,48 @@ static void wait_for_title_switch(void)
 	xa_log("xa: title %s after %u ms\n", switched ? "switched and settled" : "unchanged", ms);
 }
 
+static void flush_dcache_range(const void *ptr, u32 bytes)
+{
+	if (!ptr || !bytes)
+		return;
+	uintptr_t start = (uintptr_t)ptr & ~(uintptr_t)127u;
+	uintptr_t end = ((uintptr_t)ptr + bytes + 127u) & ~(uintptr_t)127u;
+	for (uintptr_t addr = start; addr < end; addr += 128u)
+		__asm__ __volatile__("dcbst 0, %0" :: "r"(addr) : "memory");
+	__asm__ __volatile__("sync" ::: "memory");
+}
+
+static u8 *ensure_rescan_ctx(void)
+{
+	if (g_rescan_ctx)
+		return g_rescan_ctx;
+	void *raw = ExAllocatePool(RESCAN_CTX_SIZE + 0x1000u);
+	if (!raw)
+		return NULL;
+	g_rescan_ctx = (u8 *)(((uintptr_t)raw + 0xFFFu) & ~(uintptr_t)0xFFFu);
+	memset(g_rescan_ctx, 0, RESCAN_CTX_SIZE);
+	return g_rescan_ctx;
+}
+
 static void grab_present_adapter(void)
 {
-	volatile s32 *done = (volatile s32 *)(g_rescan_ctx + RESCAN_EVENT + 4); /* SignalState */
+	u8 *ctx = ensure_rescan_ctx();
+	volatile s32 *done;
 	u32 matches = g_xa.match_calls;
-	void *node = find_unrecognized_device();
+	void *node;
 	unsigned int ms;
+	u64 start_ms, done_at_ms = 0;
 
+	if (!ctx) {
+		xa_log("xa: out of memory allocating rescan context\n");
+		return;
+	}
+	done = (volatile s32 *)(ctx + RESCAN_EVENT + 4); /* SignalState */
+	if (HubDidBootUnrecRescanComplete()) {
+		xa_log("xa: boot unrecognized rescan already completed\n");
+		return;
+	}
+	node = find_unrecognized_device();
 	if (!node) {
 		xa_log("xa: no device waiting in the unrecognized list\n");
 		return;
@@ -964,14 +1002,30 @@ static void grab_present_adapter(void)
 		       (u32)node);
 		return;
 	}
-	memset(g_rescan_ctx, 0, sizeof(g_rescan_ctx));
-	KeInitializeEvent((KEVENT *)(g_rescan_ctx + RESCAN_EVENT), 0 /* notification */, 0);
+	memset(ctx, 0, RESCAN_CTX_SIZE);
+	KeInitializeEvent((KEVENT *)(ctx + RESCAN_EVENT), 0 /* notification */, 0);
+	flush_dcache_range(ctx, RESCAN_CTX_SIZE);
 	BARRIER();
 	xa_log("xa: unrecognized device present (node %08x): asking Usbd to offer it again\n",
 	       (u32)node);
-	xa_usbd_run(rescan_on_usbd_dpc, g_rescan_ctx);
-	for (ms = 0; ms < RESCAN_WAIT_MS && !g_usb.node; ms += 10)
-		wait_ms(10);
+	start_ms = xa_now_ms();
+	xa_usbd_run(rescan_on_usbd_dpc, ctx);
+	for (;;) {
+		u64 now_ms = xa_now_ms();
+		BARRIER();
+		if (*done) {
+			if (!done_at_ms)
+				done_at_ms = now_ms ? now_ms : 1;
+			if (g_usb.node || (now_ms - done_at_ms) >= 100)
+				break;
+		}
+		if ((now_ms - start_ms) >= RESCAN_WAIT_MS || HubIsUnloading())
+			break;
+		wait_ms(20);
+	}
+	if (*done)
+		HubNoteBootUnrecRescanCompleted();
+	ms = (unsigned int)(xa_now_ms() - start_ms);
 	xa_log("xa: rescan %s after %u ms, match calls +%u, adapter %s\n",
 	       *done ? "done" : "still running", ms, g_xa.match_calls - matches,
 	       g_usb.node ? "claimed" : "not offered: re-plug it");
@@ -1024,16 +1078,24 @@ BODY u32 XaThreadC(void *context)
 
 	(void)context;
 	xa_log("xa: driver thread started\n");
-	/* Load firmware once at startup without blocking or retrying if no Xbox Wireless
-	 * Adapter firmware is installed; lazy reload still runs if an adapter appears. */
-	if (!HubIsUnloading())
-		load_all_firmware();
 
-	/* Coordinate boot USB port rescan under HubBootUsbLock only when adapter firmware
-	 * actually exists on disk, so users without a Microsoft adapter never disturb USB. */
-	if (xa_boot_grab && (g_fw[0].data != NULL || g_fw[1].data != NULL) && !HubIsUnloading()) {
-		wait_for_title_switch();
-		if (!g_usb.node && !HubIsUnloading()) {
+	/* Wait until console boot storage settles before rescanning parked devices;
+	 * firmware .bin files are loaded lazily only if a Microsoft adapter appears. */
+	while (!HubIsUnloading() && !HubIsBootStorageSettled() && !g_usb.node)
+		wait_ms(100);
+
+	if (!HubIsUnloading() && !HubConfigGet()->enable_usb_audio)
+		HubEnsureConfigLoadedFromDisk();
+
+	if (xa_boot_grab && !g_usb.node && !HubIsUnloading() &&
+	    !HubConfigGet()->enable_usb_audio && !HubDidBootUnrecRescanComplete() &&
+	    find_unrecognized_device() != NULL) {
+		load_all_firmware();
+		if (HubShouldRunXAdapterBootGrab(HubConfigGet()->enable_usb_audio,
+						 HubDidBootUnrecRescanComplete(),
+						 find_unrecognized_device() != NULL,
+						 g_fw[0].data != NULL,
+						 g_fw[1].data != NULL)) {
 			HubBootUsbLock();
 			if (!g_usb.node && !HubIsUnloading())
 				grab_present_adapter();
@@ -1050,6 +1112,10 @@ BODY u32 XaThreadC(void *context)
 				do_release();
 			wait_ms(25);
 		}
+		if (HubIsUnloading())
+			break;
+		while (!HubIsUnloading() && !HubIsBootStorageSettled())
+			wait_ms(100);
 		if (HubIsUnloading())
 			break;
 		node = g_usb.node;

@@ -21,9 +21,10 @@ inline bool ShouldResetBootPort(unsigned saved_unrec_mask,
   const unsigned bit = 1u << port;
   if ((reset_done_mask & bit) != 0u) return false;
   if (same_as_active_audio) return false;
+  if (primary_if_claimed) return false;
   if (dev_class == 0x08u || dev_class == 0x09u) return false;
   if (has_if_desc && (if_class == 0x08u || if_class == 0x09u)) return false;
-  const bool is_unclaimed_xinput = !primary_if_claimed && has_if_desc &&
+  const bool is_unclaimed_xinput = has_if_desc &&
                                    if_class == 0xFFu && if_subclass == 0x5Du;
   const bool is_saved_unrec = (saved_unrec_mask & bit) != 0u;
   if (!is_saved_unrec && !is_unclaimed_xinput) return false;
@@ -32,10 +33,6 @@ inline bool ShouldResetBootPort(unsigned saved_unrec_mask,
     // 3rd-party XInput controller port (or its unrecognized composite parent)
     // without disturbing the active DAC.
     return is_unclaimed_xinput || (is_saved_unrec && !has_if_desc);
-  }
-  if (has_if_desc && if_class == 0xFFu && if_subclass == 0x5Du &&
-      primary_if_claimed) {
-    return false;
   }
   return true;
 }
@@ -47,10 +44,9 @@ inline bool IsExternalHubNodeCandidate(bool same_as_active_audio,
                                        bool has_if_desc,
                                        unsigned char if_class,
                                        bool has_unrec_mask) {
-  if (same_as_active_audio) return false;
+  if (!has_driver || same_as_active_audio) return false;
   if (has_unrec_mask) return true;
-  if (has_if_desc) return if_class == 0x09u;
-  return has_driver;
+  return has_if_desc && if_class == 0x09u;
 }
 
 // Decides whether a downstream child node attached to an external USB Hub
@@ -81,6 +77,14 @@ inline bool ShouldResetBootHubPort(unsigned reset_done_mask,
   if ((reset_done_mask & (1u << root_port)) != 0u) return false;
   if (hub_has_unsafe_child || hub_has_active_audio) return false;
   return hub_has_unclaimed_xinput || hub_has_unrec_child;
+}
+
+// Only run Tier 3 OHCI boot recovery when at least one unrecognized USB
+// device or saved unrecognized mask/hub was recorded for this boot.
+inline bool ShouldRunTier3OhciScan(unsigned unrec_entries,
+                                   bool any_saved_unrec_mask,
+                                   bool any_saved_unrec_hub) {
+  return unrec_entries > 0u || any_saved_unrec_mask || any_saved_unrec_hub;
 }
 
 }  // namespace usb_boot

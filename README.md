@@ -32,14 +32,14 @@
 
 > **Target Kernel:** Xbox 360 Dashboard **17559** (`UsbdSecPatch` also supports earlier kernels; `usb_audio360` and `xa` target retail `17559`). Checked on RGH and **Winchester (`ABadAvatar` + `XeUnshackle MAX` + `Aurora`)**.
 
-### Step 1 — Safe USB Test (Recommended Before Editing HDD Config)
+### Step 1 — Safe USB Test (HDD + USB or USB-Only Without Internal HDD/SSD)
 1. Copy `USB_MULTI_HUB_X360.xex` to the root of a **FAT32** USB flash drive (`Usb0:\USB_MULTI_HUB_X360.xex`).
-2. Back up your current `Hdd:\launch.ini` and temporarily test with DashLaunch using:
+2. Add the plugin entry to `Hdd:\launch.ini` (or `Usb:\launch.ini` on consoles with no internal HDD/SSD), removing or commenting out standalone `UsbdSecPatch.xex`, `usb_audio360.xex`, and `xa.xex`:
    ```ini
    [Plugins]
-   plugin1 = Usb0:\USB_MULTI_HUB_X360.xex
+   plugin1 = Usb:\USB_MULTI_HUB_X360.xex
    ```
-   *(If you previously loaded `UsbdSecPatch.xex`, `usb_audio360.xex`, or `xa.xex`, comment them out first.)*
+   *(On USB-only setups without an HDD/SSD, `0.2.0` performs zero disk I/O at startup and defers all log/INI writes and USB recovery until after the launcher -> Aurora handoff settles and while Xbox Guide / USB Audio UI is closed, opening direct storage paths next to the plugin with no symbolic link creation or persistent write handles.)*
 3. **Safety Tip:** If anything ever prevents dashboard boot, power off the console, hold **`RB`** on your controller while powering back on, and DashLaunch will skip all plugins so you can restore `launch.ini`.
 
 ### Step 2 — Permanent HDD Installation

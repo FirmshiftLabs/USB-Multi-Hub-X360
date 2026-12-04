@@ -33,6 +33,13 @@ uint32_t HubXamNotifyQueueUI(
 void HubSetUnloading(int unloading);
 int HubIsUnloading(void);
 
+// Tracks whether the shared boot unrecognized-port rescan already ran.
+void HubNoteBootUnrecRescanCompleted(void);
+int HubDidBootUnrecRescanComplete(void);
+#ifdef HUB_HOST_BUILD
+void HubResetBootUnrecRescanForTest(void);
+#endif
+
 #ifdef __cplusplus
 }
 #endif
