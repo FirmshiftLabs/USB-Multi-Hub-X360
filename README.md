@@ -86,11 +86,9 @@ If you use an official **Microsoft Xbox Wireless Adapter** (`045E:02FE` slim or 
 
 Alongside standard wired XInput pads and USB DACs, this unified plugin has been hardware-verified on retail **Xbox 360 E (`Winchester`, 17559, `ABadAvatar` + `XeUnshackle MAX` + `Aurora`)** as well as RGH consoles:
 
-- **GameSir G7 Pro (`3537:105F` ZZZ / `3537:10A9` Wuchang)** (wireless dongle + 3.5 mm CTIA headset): Cold-boot auto-attach, hot-swap recovery, hardware `0..100` volume + capture Feature Unit (`FU 10`) initialization, 48 kHz wireless game audio playback, and 16 kHz voice microphone routing alongside standard controller input.
+- **GameSir G7 Pro (`3537:105F` ZZZ / `3537:10A9` Wuchang)** (wireless dongle + 3.5 mm CTIA headset): Cold-boot auto-attach, hot-swap recovery, hardware `0..100` volume + capture Feature Unit (`FU 10`) initialization, 48 kHz wireless game audio playback, and 16 kHz voice microphone routing alongside standard controller input. *(Note: requires Xbox 360 dongle firmware mode, available free in **Firmshift**; hardware demo on [`@Karlliyon1`](https://youtu.be/x3IJyrn82KI).)*
 - **HyperX Cloud II (`03F0:0B92`)**: Hardware dB-range `0.0 dB` (`0x0000`) unity-gain clamp (prevents `+5.0 dB` clipping), OHCI `0xc0050003` short-packet capture (`192/200 B`) + capture `FU 2` initialization, inline Guide mixer OSD, and live hot-swap stability.
 - **Microsoft Xbox Wireless Adapter (`045E:02FE` / `045E:02E6`)** + Xbox One / Series X|S controllers (up to 4 pads simultaneously).
-
-If you find this project helpful and want to support ongoing RGH homebrew integration & testing: **https://ko-fi.com/hokiet**
 
 ---
 
