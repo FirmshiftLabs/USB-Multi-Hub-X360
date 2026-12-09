@@ -20,7 +20,9 @@ if(BUILD_HOST_TESTS)
     tests/test_host.cpp
     src/hub_config.cpp
     src/hub_coordinator.cpp
+    src/secpatch/secpatch.c
     src/unified_hooks.c
+    src/xboxinput/gip_wired.c
     src/compat/xtl_compat.cpp
     src/compat/softfp_ppc.c
     src/usbaudio/settings_ini.cpp
@@ -35,6 +37,7 @@ if(BUILD_HOST_TESTS)
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/usbaudio"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/xadapter"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/xboxinput"
   )
   set_target_properties(hub_host_tests PROPERTIES CXX_STANDARD 11 C_STANDARD 11)
   add_test(NAME hub_host_tests COMMAND hub_host_tests)

@@ -209,6 +209,9 @@ __attribute__((used)) struct xa_status g_xa = {
 
 static struct usbd_class_driver g_driver;
 static struct kdpc360 g_link_dpc;
+static volatile int g_driver_linked;
+static volatile int g_xa_thread_running;
+static volatile int g_xa_stop;
 static struct xa_usb g_usb;
 static struct xa_xfer g_close[4]; /* one per close step */
 static u32 g_close_step;
@@ -395,6 +398,7 @@ BODY void XaLinkDpcC(struct kdpc360 *dpc, void *context, void *arg1, void *arg2)
 	BARRIER(); /* the entry is complete before Usbd can reach it */
 	head->flink->blink = &g_driver;
 	head->flink = &g_driver;
+	g_driver_linked = 1;
 	g_xa.state = XA_WAITING;
 }
 
@@ -671,6 +675,7 @@ static void unlink_driver(void *arg)
 	((struct usbd_class_driver *)d->blink)->flink = d->flink;
 	((struct usbd_class_driver *)d->flink)->blink = d->blink;
 	BARRIER();
+	g_driver_linked = 0;
 }
 
 /* Tear down and unload ourselves so a new build can be loaded without a reboot. Runs on
@@ -778,7 +783,7 @@ static void service_commands(void)
 
 static void wait_ms(unsigned int ms)
 {
-	for (unsigned int i = 0; i < ms && !HubIsUnloading(); i += 10) {
+	for (unsigned int i = 0; i < ms && !HubIsUnloading() && !g_xa_stop; i += 10) {
 		service_commands();
 		xa_sleep_ms(10);
 	}
@@ -1051,7 +1056,6 @@ static void raise_priority(void)
 }
 
 static volatile int g_xa_started;
-static volatile int g_driver_linked;
 
 static int ensure_xinput_ready(void)
 {
@@ -1077,11 +1081,13 @@ BODY u32 XaThreadC(void *context)
 	int priority_raised = 0;
 
 	(void)context;
+	g_xa_thread_running = 1;
+	BARRIER();
 	xa_log("xa: driver thread started\n");
 
 	/* Wait until console boot storage settles before rescanning parked devices;
 	 * firmware .bin files are loaded lazily only if a Microsoft adapter appears. */
-	while (!HubIsUnloading() && !HubIsBootStorageSettled() && !g_usb.node)
+	while (!HubIsUnloading() && !g_xa_stop && !HubIsBootStorageSettled() && !g_usb.node)
 		wait_ms(100);
 
 	if (!HubIsUnloading() && !HubConfigGet()->enable_usb_audio)
@@ -1103,20 +1109,20 @@ BODY u32 XaThreadC(void *context)
 		}
 	}
 
-	while (!HubIsUnloading()) {
+	while (!HubIsUnloading() && !g_xa_stop) {
 		void *node;
 		int a;
 
-		while ((!g_usb.node || g_usb.gone) && !HubIsUnloading()) {
+		while ((!g_usb.node || g_usb.gone) && !HubIsUnloading() && !g_xa_stop) {
 			if (g_release)
 				do_release();
 			wait_ms(25);
 		}
-		if (HubIsUnloading())
+		if (HubIsUnloading() || g_xa_stop)
 			break;
-		while (!HubIsUnloading() && !HubIsBootStorageSettled())
+		while (!HubIsUnloading() && !g_xa_stop && !HubIsBootStorageSettled())
 			wait_ms(100);
-		if (HubIsUnloading())
+		if (HubIsUnloading() || g_xa_stop)
 			break;
 		node = g_usb.node;
 		a = g_adapter;
@@ -1144,11 +1150,13 @@ BODY u32 XaThreadC(void *context)
 			xa_dongle_stop(&g_dongle);
 		if (g_release)
 			do_release();
-		while (g_usb.node == node && !g_usb.gone && !HubIsUnloading())
+		while (g_usb.node == node && !g_usb.gone && !HubIsUnloading() && !g_xa_stop)
 			wait_ms(10);
 		if (g_xa.state != XA_REENUMERATING)
 			xa_log("xa: adapter removed\n");
 	}
+	g_xa_thread_running = 0;
+	BARRIER();
 	ExTerminateThread(0);
 	return 0;
 }
@@ -1185,6 +1193,8 @@ static int xa_start(void *module_handle)
 
 	if (g_xa_started)
 		return 1;
+	if (!HubIsSupported17559Kernel(HubGetKernelBuild(), HubIsDevkit()))
+		return 0;
 	g_xa.state = XA_STARTED;
 	g_xa.log_addr = (u32)&xa_log_ring;
 	if (XexGetModuleHandle("xboxkrnl.exe", &krnl) < 0)
@@ -1227,6 +1237,8 @@ static int xa_start(void *module_handle)
 	ke_dpc.usbd_processor = *(volatile u8 *)(K_USBD_TIMER_DPC + 3);
 	xa_usbd_calls_init();
 
+	g_xa_stop = 0;
+	BARRIER();
 	xa_log("xa: starting\n");
 	ExCreateThread(&thread, THREAD_STACK, &tid, 0, (void *)XaThread, 0, THREAD_FLAGS);
 
@@ -1240,9 +1252,13 @@ static int xa_start(void *module_handle)
 	ke_dpc.initialize(&g_link_dpc, (void *)XaLinkDpc, 0);
 	g_link_dpc.target_processor = ke_dpc.usbd_processor;
 	ke_dpc.insert(&g_link_dpc, 0, 0);
-	g_driver_linked = 1;
 	g_xa_started = 1;
 	return 1;
+}
+
+int XaIsDriverLinked(void)
+{
+	return g_driver_linked ? 1 : 0;
 }
 
 int XaModuleInit(void *module_handle)
@@ -1255,6 +1271,7 @@ void XaModuleShutdown(void)
 	if (!g_xa_started)
 		return;
 	g_xa_started = 0;
+	g_xa_stop = 1;
 	xa_usb_out_async(0);
 	g_usb.gone = 1;
 	BARRIER();
@@ -1264,6 +1281,9 @@ void XaModuleShutdown(void)
 	}
 	if (g_driver_linked && g_driver.flink && g_driver.blink) {
 		xa_usbd_run(unlink_driver, NULL);
-		g_driver_linked = 0;
+		for (int w = 0; w < 20 && g_driver_linked; ++w)
+			xa_sleep_ms(5);
 	}
+	for (int w = 0; w < 30 && g_xa_thread_running; ++w)
+		xa_sleep_ms(10);
 }

@@ -137,7 +137,7 @@ def render_markdown_report(results: List[Dict[str, Any]]) -> str:
             [
                 "",
                 "### Sync Checklist",
-                "1. Review the upstream diff link(s) above against `src/secpatch`, `src/usbaudio`, or `src/xadapter`.",
+                "1. Review the upstream diff link(s) above against `src/secpatch`, `src/usbaudio`, `src/xadapter`, or `src/xboxinput`.",
                 "2. Port relevant fixes into the corresponding module folder cleanly, keeping `UnifiedHooks` & `HubCoordinator` integration intact.",
                 "3. Run host tests (`ctest`) and `./build.sh`, then update `UPSTREAM_BASELINE.json`.",
             ]

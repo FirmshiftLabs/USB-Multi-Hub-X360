@@ -4,9 +4,35 @@
 
 namespace usb_boot {
 
+inline bool IsUnclaimedControllerInterface(bool has_if_desc,
+                                           unsigned char if_class,
+                                           unsigned char if_subclass) {
+  return has_if_desc && if_class == 0xFFu &&
+         (if_subclass == 0x5Du || if_subclass == 0x47u);
+}
+
+inline bool HasOtherUnrecognizedHubOrPort(
+    unsigned long long selected_root_addr,
+    unsigned selected_port,
+    const unsigned long long* table_hubs,
+    const unsigned* table_bits,
+    unsigned count) {
+  if (!table_hubs || !table_bits) return false;
+  const unsigned self_mask =
+      (selected_port < 32u) ? (1u << selected_port) : 0u;
+  for (unsigned i = 0u; i < count; ++i) {
+    const unsigned long long hub = table_hubs[i];
+    const unsigned bits = table_bits[i];
+    if (hub == 0ull || bits == 0u) continue;
+    if (hub != selected_root_addr) return true;
+    if ((bits & ~self_mask) != 0u) return true;
+  }
+  return false;
+}
+
 // Decides whether an OHCI root-hub port captured in the boot unrecognized
-// port table (or exposing an unclaimed 3rd-party XInput FF/5D interface) should
-// be reset after UsbdSecPatch has been applied.
+// port table (or exposing an unclaimed 3rd-party XInput FF/5D or GIP FF/47
+// interface) should be reset after UsbdSecPatch has been applied.
 inline bool ShouldResetBootPort(unsigned saved_unrec_mask,
                                 unsigned reset_done_mask,
                                 unsigned port,
@@ -24,8 +50,8 @@ inline bool ShouldResetBootPort(unsigned saved_unrec_mask,
   if (primary_if_claimed) return false;
   if (dev_class == 0x08u || dev_class == 0x09u) return false;
   if (has_if_desc && (if_class == 0x08u || if_class == 0x09u)) return false;
-  const bool is_unclaimed_xinput = has_if_desc &&
-                                   if_class == 0xFFu && if_subclass == 0x5Du;
+  const bool is_unclaimed_xinput =
+      IsUnclaimedControllerInterface(has_if_desc, if_class, if_subclass);
   const bool is_saved_unrec = (saved_unrec_mask & bit) != 0u;
   if (!is_saved_unrec && !is_unclaimed_xinput) return false;
   if (has_active_playback) {
@@ -59,7 +85,7 @@ inline bool IsUnclaimedHubChildCandidate(bool has_driver,
                                          unsigned char if_subclass) {
   if (has_driver || same_as_active_audio) return false;
   if (!has_if_desc) return true;
-  return if_class == 0xFFu && if_subclass == 0x5Du;
+  return IsUnclaimedControllerInterface(true, if_class, if_subclass);
 }
 
 // Decides whether an OHCI root port hosting a downstream USB Hub (class 0x09,

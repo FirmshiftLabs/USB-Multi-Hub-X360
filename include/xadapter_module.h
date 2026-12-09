@@ -8,6 +8,7 @@ extern "C" {
 
 int XaModuleInit(void* module_handle);
 void XaModuleShutdown(void);
+int XaIsDriverLinked(void);
 
 #ifdef __cplusplus
 }

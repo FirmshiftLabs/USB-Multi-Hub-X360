@@ -105,8 +105,11 @@ void HubConfigParseBuffer(const char* text, size_t length,
                           struct hub_config* out) {
   if (!out) return;
   out->enable_usbd_sec_patch = 1;
+  out->enable_xinput_caps_patch = 1;
   out->enable_usb_audio = 1;
   out->enable_xbox_wireless_adapter = 1;
+  out->enable_xbox_input = 1;
+  out->enable_guide_ui = 1;
   out->enable_stereo_downmix = 1;
   out->ignore_gamepad_usb_audio = 0;
   out->preferred_audio_vid = 0;
@@ -177,12 +180,20 @@ void HubConfigParseBuffer(const char* text, size_t length,
 
     if (ascii_eq_nocase(key, klen, "EnableUsbdSecPatch")) {
       if (parse_bool_val(val, vlen, &flag)) out->enable_usbd_sec_patch = flag;
+    } else if (ascii_eq_nocase(key, klen, "EnableXInputCapsPatch")) {
+      if (parse_bool_val(val, vlen, &flag)) {
+        out->enable_xinput_caps_patch = flag;
+      }
     } else if (ascii_eq_nocase(key, klen, "EnableUsbAudio")) {
       if (parse_bool_val(val, vlen, &flag)) out->enable_usb_audio = flag;
     } else if (ascii_eq_nocase(key, klen, "EnableXboxWirelessAdapter")) {
       if (parse_bool_val(val, vlen, &flag)) {
         out->enable_xbox_wireless_adapter = flag;
       }
+    } else if (ascii_eq_nocase(key, klen, "EnableXboxInput")) {
+      if (parse_bool_val(val, vlen, &flag)) out->enable_xbox_input = flag;
+    } else if (ascii_eq_nocase(key, klen, "EnableGuideUi")) {
+      if (parse_bool_val(val, vlen, &flag)) out->enable_guide_ui = flag;
     } else if (ascii_eq_nocase(key, klen, "EnableStereoDownmix")) {
       if (parse_bool_val(val, vlen, &flag)) out->enable_stereo_downmix = flag;
     } else if (ascii_eq_nocase(key, klen, "IgnoreGamepadUsbAudio")) {
@@ -445,6 +456,14 @@ int HubShouldRunXAdapterBootGrab(int enable_usb_audio,
   return (has_fw0 != 0 || has_fw1 != 0) ? 1 : 0;
 }
 
+int HubIsSupported17559Kernel(uint16_t kernel_build, int is_devkit) {
+  return (kernel_build == 17559u && !is_devkit) ? 1 : 0;
+}
+
+uint16_t HubGetKernelBuild(void) { return g_hub_config.kernel_build; }
+
+int HubIsDevkit(void) { return g_hub_config.is_devkit; }
+
 void HubConfigInit(void* module_handle, struct hub_config* out) {
   struct hub_config* cfg = out ? out : &g_hub_config;
   memset(cfg, 0, sizeof(*cfg));
@@ -457,6 +476,23 @@ void HubConfigInit(void* module_handle, struct hub_config* out) {
   HANDLE krnl = GetModuleHandleA("xboxkrnl.exe");
   void* pc_ldr = NULL;
   if (krnl) {
+    struct XboxKrnlVerMin {
+      WORD Major;
+      WORD Minor;
+      WORD Build;
+      WORD Qfe;
+    };
+    struct XboxKrnlVerMin* kver = NULL;
+    if (NT_SUCCESS(XexGetProcedureAddress(krnl, 344u, (void**)&kver)) && kver &&
+        (uintptr_t)kver >= 0x80000000u) {
+      cfg->kernel_build = kver->Build;
+      if (kver->Build == 17489u || kver->Build == 17559u) {
+        cfg->is_devkit =
+            ((*(const volatile uint32_t*)(uintptr_t)0x8010D334u) == 0u) ? 1
+                                                                          : 0;
+      }
+    }
+
     void* hw_info = NULL;
     if (NT_SUCCESS(XexGetProcedureAddress(krnl, 342u, &hw_info)) && hw_info) {
       g_has_internal_hdd =

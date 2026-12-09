@@ -7,6 +7,7 @@
 #include "diagnostics.h"
 #include "guide_icons.h"
 #include "guide_layout.h"
+#include "hub_config.h"
 #include "storage_gate.h"
 
 extern "C" void ua_thunk_xam_scene_create(void);
@@ -1281,6 +1282,7 @@ bool IsGuideMainScene(LPCWSTR path) {
 HRESULT SceneCreateImpl(LPCWSTR base, LPCWSTR path, void* data, HXUIOBJ* scene) {
   SceneCreateFn original = g_create_detour.Original<SceneCreateFn>();
   HRESULT result = original(base, path, data, scene);
+  if (!HubConfigGet()->enable_guide_ui || !DacConnected()) return result;
   if (SUCCEEDED(result) && scene && *scene) {
     LPCWSTR id = 0;
     // XuiElementGetId reports "HUDScene" for the outer object; the
@@ -1389,16 +1391,35 @@ HRESULT ua_settings_object_proc(HXUIOBJ object, XUIMessage* message,
 
 }  // extern "C"
 
+static bool IsGuideCompanionPresent() {
+  if (GetModuleHandleA("Nova.xex") != 0 ||
+      GetModuleHandleA("GodStix.xex") != 0 ||
+      GetModuleHandleA("GodSticks.xex") != 0 ||
+      GetModuleHandleA("godtools.xex") != 0) {
+    return true;
+  }
+  HANDLE xam = GetModuleHandleA("xam.xex");
+  void* scene_create = 0;
+  if (xam && Resolve(xam, 855, &scene_create) && scene_create) {
+    // Retail 17559 XuiSceneCreate starts with mflr r12 (0x7D8802A6). If another
+    // plugin already installed a detour there, we can safely chain after it.
+    DWORD first_word = *(const volatile DWORD*)scene_create;
+    if (first_word != 0x7D8802A6u) return true;
+  }
+  return false;
+}
+
 VOID GuideUiTick() {
-  // Chain after Nova when present. The worker only installs the detour.
+  // Chain after Nova / GodStix / xbGuard HUD plugins and avoid hooking
+  // XuiSceneCreate altogether unless EnableGuideUi=1 and a USB DAC is attached.
   static DWORD ticks = 0;
+  if (!HubConfigGet()->enable_guide_ui) return;
   if (g_install_state) return;
   ++ticks;
 
-  if (ticks < 150) return;
-  HANDLE nova = GetModuleHandleA("Nova.xex");
-
-  if (!nova && ticks < 600) return;
+  if (ticks < 70) return;
+  if (!IsGuideCompanionPresent() && ticks < 480) return;
+  if (!DacConnected()) return;
   LONG state = Install() ? 1 : -1;
   InterlockedExchange(&g_install_state, state);
   EmitGuideDiagOnce(1, (DWORD)state);

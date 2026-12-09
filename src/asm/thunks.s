@@ -59,6 +59,7 @@
 
 /* Entry point from Xbox 360 kernel loader */
 NV64_THUNK DllMain, hub_dll_main
+NV64_THUNK HubBootstrapThunk, HubBootstrapWorkerC
 
 /* UsbAudio kernel / XAM / USBD / MEC / SMC / XUI callbacks & detours */
 NV64_THUNK ua_thunk_add_device_complete,    ua_add_device_complete_hook
@@ -102,6 +103,23 @@ NV64_THUNK XaReadStateHook,  XaReadStateHookC
 NV64_THUNK XaCapsHook,       XaCapsHookC
 NV64_THUNK XaSetStateHook,   XaSetStateHookC
 NV64_THUNK XaXamThread,      XaXamThreadC
+
+/* Wired XboxInput callbacks & detours */
+NV64_THUNK XiLinkDpc,        XiLinkDpcC
+NV64_THUNK XiCallDpc,        XiCallDpcC
+NV64_THUNK XiMatch,          XiMatchC
+NV64_THUNK XiAddDevice,      XiAddDeviceC
+NV64_THUNK XiRemoveDevice,   XiRemoveDeviceC
+NV64_THUNK XiInDone,         XiInDoneC
+NV64_THUNK XiOutDone,        XiOutDoneC
+NV64_THUNK XiCtrlDone,       XiCtrlDoneC
+NV64_THUNK XiCloseDone,      XiCloseDoneC
+NV64_THUNK XiDriverThread,   XiDriverThreadC
+NV64_THUNK XiXamThread,      XiXamThreadC
+NV64_THUNK XiReadStateHook,  XiReadStateHookC
+NV64_THUNK XiCapsExHook,     XiCapsExHookC
+NV64_THUNK XiCapsHook,       XiCapsHookC
+NV64_THUNK XiSetStateHook,   XiSetStateHookC
 
 /* uint32_t xa_kcall9(const void *fn, const uint32_t args[9])
  * Places args[0..7] in r3..r10 and zero-extended args[8] at sp+0x50..0x57. */

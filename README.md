@@ -2,7 +2,15 @@
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
-**USB Multi-Hub X360** merges three essential open-source Xbox 360 RGH/JTAG DashLaunch plugins into **one single System DLL (`.xex`)**, freeing **2 of the 5** DashLaunch `plugin1..plugin5` slots while coordinating kernel security patches, USB Audio playback/capture, and Xbox One / Series wireless controllers cleanly without hook collisions.
+**USB Multi-Hub X360 (`v0.3.0`)** merges five open-source Xbox 360 RGH/JTAG/BadUpdate DashLaunch plugins into **one System DLL (`.xex`)**, freeing DashLaunch `plugin1..plugin5` slots while coordinating kernel security patches, XInput capability fixes, USB Audio playback/capture, wired Xbox One / Series controllers, and the official Xbox Wireless Adapter without hook collisions.
+
+## Important Notes Before Installing
+
+- **Not Bluetooth (`BT360`):** This plugin does not enable generic USB Bluetooth dongles or Bluetooth controller pairing. Wireless Xbox One / Series support requires the official Microsoft Xbox Wireless Adapter for Windows (`045E:02FE` or `045E:02E6`).
+- **Not a Wi-Fi network adapter driver:** The `mt76` firmware files are used strictly for controller communication with the Microsoft Xbox Wireless Adapter, not for console Wi-Fi internet access.
+- **Runs in RAM only:** DashLaunch loads this plugin into volatile memory at boot. It never writes to NAND and cannot damage the console's internal Wi-Fi board. Removing the `.xex` from `launch.ini` and rebooting restores stock behavior completely.
+- **`BadUpdate` / Exploit consoles:** Plug USB headsets or DACs in after Aurora finishes loading rather than during the exploit trigger stage.
+- **Wired Xbox One / Series USB-C (`XboxInput`) scope:** Supports buttons, triggers, sticks, Guide button, and rumble over USB cable for up to 4 wired pads (Microsoft Xbox One / Elite / Series X|S, PowerA Wired `24C6:543A`, PowerA Spectra Infinity `20D6:4002`). Audio through the controller's built-in 3.5 mm headset jack is not supported; use a USB DAC/headset plugged directly into a console USB port for audio.
 
 ---
 
@@ -10,7 +18,7 @@
 
 | Setup Mode | DashLaunch `[Plugins]` Usage | Free Slots Left (out of 5) |
 | :--- | :--- | :---: |
-| **Before (3 separate `.xex` plugins)** | `plugin1 = Hdd:\UsbdSecPatch.xex`<br>`plugin2 = Hdd:\usb_audio360.xex`<br>`plugin3 = Hdd:\xa.xex` | **2 slots** |
+| **Before (5 separate `.xex` plugins)** | `UsbdSecPatch.xex` + `XInputCapsPatch.xex` + `usb_audio360.xex` + `xa.xex` + `XboxInput.xex` | **0 slots** |
 | **After (`USB_MULTI_HUB_X360.xex`)** | `plugin1 = Hdd:\USB_MULTI_HUB_X360.xex` | **4 slots** |
 
 ---
@@ -18,19 +26,21 @@
 ## Included Features & Architecture
 
 1. **UsbdSecPatch (`InvoxiPlayGames`)** — Executed **first and synchronously** during `DLL_PROCESS_ATTACH` with full PowerPC cache flush (`dcbst / sync / icbi / sync / isync`) on `UsbdIsDeviceAuthenticated` (ordinal `745` on >= 13604, plus legacy kernel addresses) and `WgcAddDevice` / devkit `WgcBindToUser`, ensuring devices plugged in at cold boot are unlocked *before* USB drivers attach. Automatically detects if `XeUnshackle MAX` / `xeBuild` has already patched USB authentication in RAM and skips re-patching cleanly without touching CPU caches.
-2. **USB Audio 360 (`TimeoutTim` + Multi-Hub Enhancements)** —
+2. **XInputCapsPatch (`dispew`, Retail `17559`)** — Opcode-verified patch on retail `17559` allowing third-party controllers and Rock Band / Guitar Hero instruments that omit standard capability flags to report `WIRELESS | VOICE | PMD` cleanly. Can be disabled via `EnableXInputCapsPatch=0`.
+3. **USB Audio 360 (`TimeoutTim` + Multi-Hub Enhancements)** —
    - **48 kHz UAC1/UAC2 Output & ITU-R BS.775 5.1 -> Stereo Downmix:** Captures all 6 `XAudioRenderCapture` PCM channels and mixes Center (`0.7071x`) + Surround L/R (`0.7071x`) into stereo L/R cleanly in pure IEEE-754 integer soft-float arithmetic so games outputting 5.1 never drop footsteps or center dialogue.
    - **16 kHz Xbox Live/Party USB Microphone Capture:** Supports both 1-channel (`96 B/ms`, e.g., GameSir G7 Pro) and 2-channel (`192/200 B` OHCI `DataUnderrun` `0xc0050003` short reads, e.g., HyperX Cloud II) UAC1 mics, plus automatic playback & capture Feature Unit topology discovery, unmute, and safe initial gain clamping (`0.0 dB` for speaker boost amp `> +1 dB`; bounded `+6.0 dB` cap for mic boost).
-   - **Cold-Boot Auto-Attach (RGH & `ABadAvatar` / `XeUnshackle MAX`):** 3-tier non-blocking OHCI boot port recovery once the dashboard settles, preserving `Mass0:` USB storage and `045E:*` receivers while resetting composite UAC interfaces whose kernel configuration cache was overwritten during HID enumeration.
-   - **Native Xbox 360 Guide Mixer & Volume OSD (`StorageGate`-Hardened):** Clean ABI-verified `USB Audio` row in Guide -> Media (`Mute`, `Mono output`, `Properties`, live inline volume bar, mic test peak meter, per-device `usb_audio360.ini` persistence with in-place handle reuse, and deferred XUI navigation / storage gating so slow USB drives never stall Guide transitions).
-3. **Xbox Wireless Adapter Native (`Jacckii`)** — Kernel USB class driver (`0x045E:0x02FE` / `0x02E6`) supporting up to 4 wireless Xbox One / Series X|S controllers natively. Automatically checks `<plugin_dir>\`, `<plugin_dir>\firmware\`, drive roots (`Usb0:\` / `Hdd:\`), and `Apps\xadapter\` for `xone_dongle_*.bin`, and **stays silent & non-blocking** if no Xbox Wireless Adapter is attached or no `.bin` file is present.
-4. **Unified Kernel Dispatcher & Coordinator** — Replaces duplicate inline detour engines with a single 32-slot trampoline pool supporting hook chaining, mutual exclusion for boot USB port re-enumeration (`HubBootUsbLock`), and serialized XAM binding & Guide UI notifications (`HubXamBindDevice` / `HubXamNotifyQueueUI`).
+   - **Cold-Boot Auto-Attach & `BadUpdate` Hardening:** Deferred bootstrap waits for DashLaunch / Exploit -> Aurora storage settlement before arming USB detours or OHCI boot recovery, preserving `Mass0:` USB storage and `045E:*` receivers.
+   - **Native Xbox 360 Guide Mixer & Volume OSD (`StorageGate`-Hardened):** `USB Audio` row in Guide -> Media only attaches `XuiSceneCreate` when `EnableGuideUi=1` and a USB headset/DAC is connected, leaving Guide untouched on controller-only setups (including `GodSticks Tools` / `Nova.xex`).
+4. **Xbox Wireless Adapter Native (`Jacckii`)** — Kernel USB class driver (`0x045E:0x02FE` / `0x02E6`) supporting up to 4 wireless Xbox One / Series X|S controllers natively. Automatically checks `<plugin_dir>\`, `<plugin_dir>\firmware\`, drive roots (`Usb0:\` / `Hdd:\`), and `Apps\xadapter\` for `xone_dongle_*.bin`, and **stays silent & non-blocking** if no Xbox Wireless Adapter is attached or no `.bin` file is present.
+5. **XboxInput Wired GIP (`bloxmaster0811`)** — Native USB class driver (`0xFF/0x47/0xD0`) supporting up to 4 wired Xbox One, Elite, Series X|S, PowerA Wired (`24C6:543A`), and PowerA Spectra Infinity (`20D6:4002`) controllers with full button/trigger/stick mapping, Guide button support, rate-limited rumble, and clean unplug/replug lifecycle alongside `Xbox Wireless Adapter`.
+6. **Unified Kernel Dispatcher & Coordinator** — Shared 32-slot trampoline pool supporting hook chaining, mutual exclusion for boot USB port re-enumeration (`HubBootUsbLock`), serialized XAM binding (`HubXamBindDevice`), and strict **Kernel `17559` Guard** (`XboxKrnlVersion->Build == 17559` retail required before attaching `17559` hooks; older kernels such as `17526` log and skip safely instead of triggering RROD).
 
 ---
 
 ## Installation (RGH / JTAG / BadUpdate / ABadAvatar)
 
-> **Target Kernel:** Xbox 360 Dashboard **17559** (`UsbdSecPatch` also supports earlier kernels; `usb_audio360` and `xa` target retail `17559`). Checked on RGH and **Winchester (`ABadAvatar` + `XeUnshackle MAX` + `Aurora`)**.
+> **Target Kernel:** Retail Xbox 360 Dashboard **17559** (`UsbdSecPatch` also supports earlier kernels; `usb_audio360`, `xadapter`, `XboxInput`, and `XInputCapsPatch` auto-check `XboxKrnlVersion->Build == 17559` and safely skip + log on older kernels such as `17526`). Checked on RGH and **Winchester (`ABadAvatar` + `XeUnshackle MAX` + `Aurora`)**.
 
 ### Step 1 — Safe USB Test (HDD + USB or USB-Only Without Internal HDD/SSD)
 1. Copy `USB_MULTI_HUB_X360.xex` to the root of a **FAT32** USB flash drive (`Usb0:\USB_MULTI_HUB_X360.xex`).
@@ -39,7 +49,7 @@
    [Plugins]
    plugin1 = Usb:\USB_MULTI_HUB_X360.xex
    ```
-   *(On USB-only setups without an HDD/SSD, `0.2.0` performs zero disk I/O at startup and defers all log/INI writes and USB recovery until after the launcher -> Aurora handoff settles and while Xbox Guide / USB Audio UI is closed, opening direct storage paths next to the plugin with no symbolic link creation or persistent write handles.)*
+   *(On USB-only setups without an HDD/SSD, `0.3.0` performs zero disk I/O at startup and defers all log/INI writes and USB recovery until after the launcher -> Aurora handoff settles and while Xbox Guide / USB Audio UI is closed, opening direct storage paths next to the plugin with no symbolic link creation or persistent write handles.)*
 3. **Safety Tip:** If anything ever prevents dashboard boot, power off the console, hold **`RB`** on your controller while powering back on, and DashLaunch will skip all plugins so you can restore `launch.ini`.
 
 ### Step 2 — Permanent HDD Installation
@@ -53,14 +63,19 @@ Once verified from USB:
 3. Reboot the console.
 
 ### Optional: Configuration & Audio Priority (`usb_multi_hub.ini`)
-No `.ini` file is required — all modules and 5.1 downmix are **enabled by default**. Place [`config/usb_multi_hub.ini`](config/usb_multi_hub.ini) next to `USB_MULTI_HUB_X360.xex` to customize modules or audio device priority:
+No `.ini` file is required — all five modules and 5.1 downmix are **enabled by default**. Place [`config/usb_multi_hub.ini`](config/usb_multi_hub.ini) next to `USB_MULTI_HUB_X360.xex` to customize modules or audio device priority:
 ```ini
 [Modules]
 EnableUsbdSecPatch=1
+EnableXInputCapsPatch=1
 EnableUsbAudio=1
 EnableXboxWirelessAdapter=1
+EnableXboxInput=1
 
 [Audio]
+# 1 = Enable Guide -> Media USB Audio volume bar when a USB headset is attached
+EnableGuideUi=1
+
 # 1 = Mix 5.1 Center & Surround channels into Stereo (ITU-R BS.775)
 EnableStereoDownmix=1
 
@@ -73,6 +88,10 @@ IgnoreGamepadUsbAudio=0
 #PreferredAudioVidPid=03f0:0b92
 #IgnoredAudioVidPid=3537:105f
 ```
+
+### Companion Stealth / HUD Plugins (`xbGuard`, `GodSticks Tools`, `Nova`)
+- In `launch.ini`, place your stealth server (`xbGuard.xex` or similar) before `USB_MULTI_HUB_X360.xex` (for example `plugin1 = xbdm.xex`, `plugin2 = xbGuard.xex`, `plugin3 = USB_MULTI_HUB_X360.xex`).
+- If another HUD plugin conflicts with the Guide Media menu, set `EnableGuideUi=0` (or `EnableUsbAudio=0` when using controllers only) in `usb_multi_hub.ini`.
 
 ### Optional: Microsoft Xbox Wireless Adapter Firmware (`get-firmware.cmd`)
 If you use an official **Microsoft Xbox Wireless Adapter** (`045E:02FE` slim or `045E:02E6` original) for Xbox One / Series X|S pads:
@@ -88,7 +107,8 @@ Alongside standard wired XInput pads and USB DACs, this unified plugin has been 
 
 - **GameSir G7 Pro (`3537:105F` ZZZ / `3537:10A9` Wuchang)** (wireless dongle + 3.5 mm CTIA headset): Cold-boot auto-attach, hot-swap recovery, hardware `0..100` volume + capture Feature Unit (`FU 10`) initialization, 48 kHz wireless game audio playback, and 16 kHz voice microphone routing alongside standard controller input. *(Note: requires Xbox 360 dongle firmware mode, available free in **Firmshift**; hardware demo on [`@Karlliyon1`](https://youtu.be/x3IJyrn82KI).)*
 - **HyperX Cloud II (`03F0:0B92`)**: Hardware dB-range `0.0 dB` (`0x0000`) unity-gain clamp (prevents `+5.0 dB` clipping), OHCI `0xc0050003` short-packet capture (`192/200 B`) + capture `FU 2` initialization, inline Guide mixer OSD, and live hot-swap stability.
-- **Microsoft Xbox Wireless Adapter (`045E:02FE` / `045E:02E6`)** + Xbox One / Series X|S controllers (up to 4 pads simultaneously).
+- **Microsoft Xbox Wireless Adapter (`045E:02FE` / `045E:02E6`)** + Xbox One / Series X|S controllers (up to 4 wireless pads simultaneously).
+- **Wired Xbox One / Elite / Series X|S USB-C (`045E:02D1/02DD/02E3/02EA/0B00/0B12`)**, **PowerA Wired (`24C6:543A`)**, and **PowerA Spectra Infinity (`20D6:4002`)** via integrated `XboxInput`.
 
 ---
 

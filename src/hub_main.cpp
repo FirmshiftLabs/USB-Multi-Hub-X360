@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Unified DashLaunch System DLL entrypoint orchestrating:
-//   1. UsbdSecPatch (synchronous, cache-flushed before any USB/XAM hook)
-//   2. USB Audio 360 (UAC1/UAC2 48 kHz game audio + microphone + Guide mixer)
-//   3. Xbox Wireless Adapter (native Xbox One / Series X|S controller driver)
+//   1. UsbdSecPatch + XInputCapsPatch (synchronous RAM patches with rollback)
+//   2. Boot settlement & usb_multi_hub.ini loading (offloaded from DllMain)
+//   3. Kernel 17559 Guard (safe skip + log on non-17559 kernels like 17526)
+//   4. Xbox Wireless Adapter (xadapter) + XboxInput (wired GIP) + USB Audio 360
 #include <stddef.h>
+#include <string.h>
 #include "xtl.h"
 #include "xui.h"
 
@@ -13,6 +15,7 @@
 #include "unified_hooks.h"
 #include "usbaudio_module.h"
 #include "xadapter_module.h"
+#include "xboxinput_module.h"
 
 #define HUB_ABI_ASSERT(name, expr) typedef char hub_abi_assert_##name[(expr) ? 1 : -1]
 HUB_ABI_ASSERT(xui_propval_size, sizeof(XUIElementPropVal) == 32);
@@ -47,6 +50,18 @@ extern "C" const crt_ctor_fn g_hub_ctors_start[];
 extern "C" const crt_ctor_fn g_hub_ctors_end[];
 
 static volatile LONG g_crt_ran = 0;
+static volatile LONG g_lifecycle_lock_init = 0;
+static CRITICAL_SECTION g_lifecycle_lock;
+static HANDLE g_hub_module = NULL;
+static volatile LONG g_bootstrap_done = 0;
+
+extern "C" void HubBootstrapThunk(void);
+
+static void hub_init_lifecycle_lock(void) {
+  if (InterlockedCompareExchange(&g_lifecycle_lock_init, 1, 0) == 0) {
+    InitializeCriticalSection(&g_lifecycle_lock);
+  }
+}
 
 static void hub_run_cpp_constructors(void) {
   if (InterlockedCompareExchange(&g_crt_ran, 1, 0) != 0) return;
@@ -56,30 +71,134 @@ static void hub_run_cpp_constructors(void) {
   }
 }
 
+static void hub_write_unsupported_kernel_log(uint16_t build, int is_devkit) {
+  char msg[256];
+  int len = hub_snprintf(
+      msg, sizeof(msg),
+      "[USB-Multi-Hub-X360 v%s] Unsupported kernel build %u%s detected "
+      "(retail 17559 required for USB Audio, Wireless Adapter, XboxInput, "
+      "and XInputCapsPatch). Skipping 17559-only modules safely.\r\n",
+      HUB_VERSION_STRING, (unsigned)build, is_devkit ? " devkit" : "");
+  if (len <= 0) return;
+
+  char candidates[3][280];
+  int count = 0;
+  const char* dir = HubGetPluginDirNt();
+  if (dir && dir[0]) {
+    hub_snprintf(candidates[count++], sizeof(candidates[0]),
+                 "%s\\usb_audio360.log", dir);
+  }
+  hub_snprintf(candidates[count++], sizeof(candidates[0]),
+               "Usb:\\usb_audio360.log");
+  if (HubHasInternalHdd()) {
+    hub_snprintf(candidates[count++], sizeof(candidates[0]),
+                 "\\Device\\Harddisk0\\Partition1\\usb_audio360.log");
+  }
+
+  for (int i = 0; i < count; ++i) {
+    HANDLE f = CreateFileA(candidates[i], GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f != INVALID_HANDLE_VALUE) {
+      DWORD written = 0;
+      WriteFile(f, msg, (DWORD)len, &written, NULL);
+      FlushFileBuffers(f);
+      CloseHandle(f);
+      break;
+    }
+  }
+}
+
+extern "C" DWORD HubBootstrapWorkerC(void* arg) {
+  (void)arg;
+  while (!HubIsUnloading() && !HubIsBootStorageSettled()) {
+    Sleep(50);
+  }
+  if (HubIsUnloading()) {
+    InterlockedExchange(&g_bootstrap_done, 1);
+    ExTerminateThread(0);
+    return 0;
+  }
+
+  HubEnsureConfigLoadedFromDisk();
+  const struct hub_config* cfg = HubConfigGet();
+
+  if (!cfg->enable_usbd_sec_patch) {
+    UsbdSecPatchRevert();
+  }
+  if (!cfg->enable_xinput_caps_patch) {
+    XInputCapsPatchRevert();
+  }
+
+  if (!HubIsSupported17559Kernel(cfg->kernel_build, cfg->is_devkit)) {
+    hub_write_unsupported_kernel_log(cfg->kernel_build, cfg->is_devkit);
+    InterlockedExchange(&g_bootstrap_done, 1);
+    ExTerminateThread(0);
+    return 0;
+  }
+
+  EnterCriticalSection(&g_lifecycle_lock);
+  if (!HubIsUnloading()) {
+    // Link USB class drivers into K_DRIVER_LIST before UsbAudio starts its boot
+    // rescan so cold-boot parked adapters and wired Series pads attach together.
+    if (cfg->enable_xbox_wireless_adapter) {
+      if (XaModuleInit(g_hub_module)) {
+        for (int i = 0; i < 20 && !XaIsDriverLinked() && !HubIsUnloading();
+             ++i) {
+          Sleep(10);
+        }
+      }
+    }
+    if (cfg->enable_xbox_input && !HubIsUnloading()) {
+      if (XboxInputModuleInit(g_hub_module)) {
+        for (int i = 0;
+             i < 20 && !XboxInputIsDriverLinked() && !HubIsUnloading(); ++i) {
+          Sleep(10);
+        }
+      }
+    }
+    if (cfg->enable_usb_audio && !HubIsUnloading()) {
+      UsbAudioModuleInit(g_hub_module);
+    }
+  }
+  LeaveCriticalSection(&g_lifecycle_lock);
+
+  InterlockedExchange(&g_bootstrap_done, 1);
+  ExTerminateThread(0);
+  return 0;
+}
+
 extern "C" BOOL hub_dll_main(HANDLE hModule, DWORD reason, LPVOID lpReserved) {
   (void)lpReserved;
   if (reason == DLL_PROCESS_ATTACH) {
     hub_run_cpp_constructors();
+    hub_init_lifecycle_lock();
     HubHooksInit();
     HubCoordinatorInit();
+    g_hub_module = hModule;
+    InterlockedExchange(&g_bootstrap_done, 0);
 
     struct hub_config cfg;
     HubConfigInit(hModule, &cfg);
 
-    // Phase 1 (CRITICAL): Patch UsbdIsDeviceAuthenticated synchronously + flush
-    // PowerPC instruction/data caches BEFORE any USB driver or thread starts.
-    if (cfg.enable_usbd_sec_patch) {
-      UsbdSecPatchInit();
+    // Phase 1 (CRITICAL): Apply synchronous RAM patches & cache flush in
+    // DllMain BEFORE any USB driver enumerates. Disk INI toggles can still
+    // revert these cleanly in HubBootstrapWorkerC right after storage settles.
+    UsbdSecPatchInit();
+    if (HubIsSupported17559Kernel(cfg.kernel_build, cfg.is_devkit)) {
+      XInputCapsPatchInit();
+      UsbAudioSnapshotBootUnrecTable();
     }
 
-    // Phase 2: USB Audio 48 kHz + mic + Guide UI module.
-    if (cfg.enable_usb_audio) {
-      UsbAudioModuleInit(hModule);
-    }
-
-    // Phase 3: Native Xbox Wireless Adapter module (non-blocking if absent).
-    if (cfg.enable_xbox_wireless_adapter) {
-      XaModuleInit(hModule);
+    // Defer disk I/O, USB detours, class drivers, and AudioWorker startup until
+    // DashLaunch -> Aurora boot/storage settlement completes (fixes BadUpdate).
+    HANDLE boot_thread = NULL;
+    DWORD tid = 0;
+    if (NT_SUCCESS(ExCreateThread(&boot_thread, 0x8000u, &tid, NULL,
+                                  (PVOID)HubBootstrapThunk, NULL, 0x2u)) &&
+        boot_thread) {
+      NtClose(boot_thread);
+    } else {
+      InterlockedExchange(&g_bootstrap_done, 1);
     }
 
     return TRUE;
@@ -87,10 +206,21 @@ extern "C" BOOL hub_dll_main(HANDLE hModule, DWORD reason, LPVOID lpReserved) {
 
   if (reason == DLL_PROCESS_DETACH) {
     HubSetUnloading(1);
+    for (int i = 0;
+         i < 30 && InterlockedCompareExchange(&g_bootstrap_done, 0, 0) == 0;
+         ++i) {
+      Sleep(10);
+    }
+    hub_init_lifecycle_lock();
+    EnterCriticalSection(&g_lifecycle_lock);
+    XboxInputModuleShutdown();
     XaModuleShutdown();
     UsbAudioModuleShutdown();
+    UsbdSecPatchRevert();
+    XInputCapsPatchRevert();
     HubDetoursRemoveAll();
     HubCoordinatorShutdown();
+    LeaveCriticalSection(&g_lifecycle_lock);
     return TRUE;
   }
 

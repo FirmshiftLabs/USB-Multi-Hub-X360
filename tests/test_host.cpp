@@ -24,6 +24,8 @@
 #include "cleanup_lifecycle.h"
 #include "transfer_ownership.h"
 #include "unified_hooks.h"
+#include "secpatch.h"
+#include "gip_wired.h"
 #include "guide_icons.h"
 #include "xtl.h"
 #include "xui.h"
@@ -915,7 +917,7 @@ int main(void) {
 
   // 22. Boot storage settle gate, NTP jump resilience & HDD-less USB-only routing
   {
-    assert(strcmp(HUB_VERSION_STRING, "0.2.0") == 0);
+    assert(strcmp(HUB_VERSION_STRING, "0.3.0") == 0);
     struct HubBootSettleState st;
     HubBootSettleInit(&st, 1000u, 0x82000000u);
     // Blocked before 8000ms attach window
@@ -1430,6 +1432,291 @@ int main(void) {
     assert(usb_boot::ShouldRunTier3OhciScan(0u, true, true));
     assert(usb_boot::ShouldResetBootPort(0x04u, 0x00u, 2, false, false, false, 0x00u, true, 0xFFu, 0x5Du));
     assert(usb_boot::ShouldResetBootHubPort(0x00u, 1, false, false, false, true, true));
+  }
+
+  // 30. v0.3.0 INI options, Kernel 17559 Guard, & XInputCapsPatch validator
+  {
+    assert(strcmp(HUB_VERSION_STRING, "0.3.0") == 0);
+
+    struct hub_config cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.kernel_build = 17559u;
+    cfg.is_devkit = 0;
+    HubConfigParseBuffer(NULL, 0, &cfg);
+    assert(cfg.enable_xinput_caps_patch == 1);
+    assert(cfg.enable_xbox_input == 1);
+    assert(cfg.enable_guide_ui == 1);
+    // HubConfigParseBuffer preserves runtime kernel identity fields.
+    assert(cfg.kernel_build == 17559u && cfg.is_devkit == 0);
+
+    const char* toggle_ini =
+        "[Modules]\n"
+        "EnableXInputCapsPatch=0\n"
+        "EnableXboxInput=false\n"
+        "[Audio]\n"
+        "EnableGuideUi=off\n";
+    HubConfigParseBuffer(toggle_ini, strlen(toggle_ini), &cfg);
+    assert(cfg.enable_xinput_caps_patch == 0);
+    assert(cfg.enable_xbox_input == 0);
+    assert(cfg.enable_guide_ui == 0);
+    assert(cfg.enable_usb_audio == 1);
+    assert(cfg.enable_xbox_wireless_adapter == 1);
+
+    // Kernel 17559 Guard matrix (BetoPy1986 17526 RROD prevention)
+    assert(HubIsSupported17559Kernel(17559u, 0) == 1);
+    assert(HubIsSupported17559Kernel(17526u, 0) == 0);
+    assert(HubIsSupported17559Kernel(17489u, 0) == 0);
+    assert(HubIsSupported17559Kernel(17489u, 1) == 0);
+    assert(HubIsSupported17559Kernel(17559u, 1) == 0);
+    assert(HubIsSupported17559Kernel(0u, 0) == 0);
+
+    // XInputCapsPatch opcode validator
+    assert(SecPatchCheckXInputCapsWords(
+               XINPUT_CAPS_BAIL_ORIG_17559,
+               XINPUT_CAPS_FLAGS_ORIG_17559) == 1);
+    assert(SecPatchCheckXInputCapsWords(
+               XINPUT_CAPS_BAIL_PATCH_17559,
+               XINPUT_CAPS_FLAGS_PATCH_17559) == 2);
+    assert(SecPatchCheckXInputCapsWords(
+               XINPUT_CAPS_BAIL_PATCH_17559,
+               XINPUT_CAPS_FLAGS_ORIG_17559) == 1);
+    assert(SecPatchCheckXInputCapsWords(0x418200D8u,
+                                         XINPUT_CAPS_FLAGS_ORIG_17559) == 0);
+    assert(SecPatchCheckXInputCapsWords(XINPUT_CAPS_BAIL_ORIG_17559,
+                                         0x38600001u) == 0);
+  }
+
+  // 31. XboxInput 8-profile USB descriptor matching & isolation
+  {
+    const uint8_t gip_if0[9] = {9, 4, 0, 0, 2, 0xFF, 0x47, 0xD0, 0};
+    const uint8_t gip_if1_audio[9] = {9, 4, 1, 0, 2, 0xFF, 0x47, 0xD0, 0};
+    const uint8_t xinput_360_if[9] = {9, 4, 0, 0, 2, 0xFF, 0x5D, 0x01, 0};
+
+    auto make_dev = [](uint16_t vid, uint16_t pid, uint8_t out[18]) {
+      memset(out, 0, 18);
+      out[0] = 18;
+      out[1] = 1;
+      out[8] = (uint8_t)(vid & 0xFFu);
+      out[9] = (uint8_t)(vid >> 8);
+      out[10] = (uint8_t)(pid & 0xFFu);
+      out[11] = (uint8_t)(pid >> 8);
+    };
+
+    uint8_t dev[18];
+    const uint16_t pids[8] = {0x02D1u, 0x02DDu, 0x02E3u, 0x02EAu,
+                              0x0B00u, 0x0B12u, 0x543Au, 0x4002u};
+    const uint16_t vids[8] = {0x045Eu, 0x045Eu, 0x045Eu, 0x045Eu,
+                              0x045Eu, 0x045Eu, 0x24C6u, 0x20D6u};
+    size_t prof_count = 0;
+    assert(GipWiredGetProfiles(&prof_count) != NULL && prof_count == 8u);
+    for (int i = 0; i < 8; ++i) {
+      make_dev(vids[i], pids[i], dev);
+      const struct gip_wired_profile* p = GipWiredMatchDescriptor(gip_if0, dev);
+      assert(p != NULL && p->vid == vids[i] && p->pid == pids[i]);
+      // Interface 1 / audio expansion is always rejected
+      assert(GipWiredMatchDescriptor(gip_if1_audio, dev) == NULL);
+      assert(GipWiredMatchDescriptor(xinput_360_if, dev) == NULL);
+    }
+
+    // Xbox Wireless Adapter VID:PIDs must NEVER be claimed by XboxInput
+    make_dev(0x045Eu, 0x02FEu, dev);
+    assert(GipWiredMatchDescriptor(gip_if0, dev) == NULL);
+    make_dev(0x045Eu, 0x02E6u, dev);
+    assert(GipWiredMatchDescriptor(gip_if0, dev) == NULL);
+    // Wired Xbox 360 pad also must not match wired GIP
+    make_dev(0x045Eu, 0x028Eu, dev);
+    assert(GipWiredMatchDescriptor(gip_if0, dev) == NULL);
+  }
+
+  // 32. GIP chunked IDENTIFY & multi-frame packet parsing (per-session state)
+  {
+    const uint8_t dev_series[18] = {18, 1, 0, 2, 0xFF, 0xFF, 0xFF, 64,
+                                    0x5E, 0x04, 0x12, 0x0B, 0, 5, 1, 2, 3, 1};
+    const uint8_t dev_elite2[18] = {18, 1, 0, 2, 0xFF, 0xFF, 0xFF, 64,
+                                    0x5E, 0x04, 0x00, 0x0B, 0, 5, 1, 2, 3, 1};
+    const uint8_t gip_if0[9] = {9, 4, 0, 0, 2, 0xFF, 0x47, 0xD0, 0};
+
+    struct gip_wired_session s0, s1;
+    GipWiredSessionInit(&s0, GipWiredMatchDescriptor(gip_if0, dev_series));
+    GipWiredSessionInit(&s1, GipWiredMatchDescriptor(gip_if0, dev_elite2));
+
+    // Drain POWER_BEFORE_ANNOUNCE packets cleanly
+    uint8_t tx[GIP_OUT_PKT_MAX];
+    assert(GipWiredPopNextTx(&s0.out_q, 10u, tx) == 5u &&
+           tx[0] == GIP_CMD_POWER && tx[4] == 0x00u);
+    assert(GipWiredPopNextTx(&s1.out_q, 10u, tx) == 5u);
+
+    // Concurrent chunk_start on s0 (total=20, payload=12 -> rem=8) & s1 (total=10, payload=4 -> rem=6)
+    uint8_t id0_a[17] = {GIP_CMD_IDENTIFY, 0xF0u /* CHUNK_START|CHUNK|INTERNAL|ACK */,
+                         0x07u, 12u, 20u};
+    uint8_t id1_a[9]  = {GIP_CMD_IDENTIFY, 0xF0u, 0x03u, 4u, 10u};
+    assert(GipWiredSessionProcessRx(&s0, id0_a, sizeof(id0_a)) == 1);
+    assert(GipWiredSessionProcessRx(&s1, id1_a, sizeof(id1_a)) == 1);
+    assert(!s0.handshake_ready && !s1.handshake_ready);
+
+    assert(GipWiredPopNextTx(&s0.out_q, 11u, tx) == 13u);
+    assert(tx[0] == GIP_CMD_ACKNOWLEDGE && tx[2] == 0x07u && tx[5] == GIP_CMD_IDENTIFY);
+    assert(tx[7] == 12u && tx[8] == 0u && tx[11] == 8u && tx[12] == 0u);
+
+    assert(GipWiredPopNextTx(&s1.out_q, 11u, tx) == 13u);
+    assert(tx[0] == GIP_CMD_ACKNOWLEDGE && tx[2] == 0x03u);
+    assert(tx[7] == 4u && tx[8] == 0u && tx[11] == 6u && tx[12] == 0u);
+
+    // Finish s1 first with empty terminator chunk (CHUNK|INTERNAL|ACK, len=0, offset=10)
+    // while s0 stays untouched (no global chunk_total bleedover)
+    uint8_t id1_end[5] = {GIP_CMD_IDENTIFY, 0x70u, 0x04u, 0u, 10u};
+    assert(GipWiredSessionProcessRx(&s1, id1_end, sizeof(id1_end)) == 1);
+    assert(s1.handshake_ready == 1u && s0.handshake_ready == 0u);
+
+    // Finish s0 with second chunk (offset=12, len=8) + back-to-back INPUT packet in same RX!
+    uint8_t id0_b_and_input[32];
+    memset(id0_b_and_input, 0, sizeof(id0_b_and_input));
+    id0_b_and_input[0] = GIP_CMD_IDENTIFY;
+    id0_b_and_input[1] = 0x70u;
+    id0_b_and_input[2] = 0x08u;
+    id0_b_and_input[3] = 8u;
+    id0_b_and_input[4] = 12u;
+    // Frame 2 starts at offset 13: GIP_CMD_INPUT len 14
+    id0_b_and_input[13] = GIP_CMD_INPUT;
+    id0_b_and_input[14] = 0x00u;
+    id0_b_and_input[15] = 0x09u;
+    id0_b_and_input[16] = 14u;
+    // Buttons: A (0x0010) | DPAD_UP (0x0100) = 0x0110 -> LE {0x10, 0x01}
+    id0_b_and_input[17] = 0x10u;
+    id0_b_and_input[18] = 0x01u;
+    // LT = 1023 (0x03FF), RT = 512 (0x0200)
+    id0_b_and_input[19] = 0xFFu;
+    id0_b_and_input[20] = 0x03u;
+    id0_b_and_input[21] = 0x00u;
+    id0_b_and_input[22] = 0x02u;
+    // LX = 12345 (0x3039)
+    id0_b_and_input[23] = 0x39u;
+    id0_b_and_input[24] = 0x30u;
+    assert(GipWiredSessionProcessRx(&s0, id0_b_and_input, 31u) == 2);
+    assert(s0.handshake_ready == 1u && s0.input_ready == 1u);
+    assert(s0.gamepad.buttons == (XI_BTN_A | XI_BTN_DPAD_UP));
+    assert(s0.gamepad.trigger_left == 255u && s0.gamepad.trigger_right == 127u);
+    assert(s0.gamepad.stick_lx == 12345);
+  }
+
+  // 33. GIP Guide key 0x5B, PowerA/Spectra quirks, & output rumble rate-limit
+  {
+    const uint8_t gip_if0[9] = {9, 4, 0, 0, 2, 0xFF, 0x47, 0xD0, 0};
+    const uint8_t dev_spectra[18] = {18, 1, 0, 2, 0xFF, 0xFF, 0xFF, 64,
+                                     0xD6, 0x20, 0x02, 0x40, 0, 1, 1, 2, 3, 1};
+    struct gip_wired_session sp;
+    GipWiredSessionInit(&sp, GipWiredMatchDescriptor(gip_if0, dev_spectra));
+    assert(sp.need_disable_audio_if == 1u);
+    assert(sp.wait_read_before_init == 1u);
+    uint8_t tx[GIP_OUT_PKT_MAX];
+    // No power packet until first read / timeout arrives
+    assert(GipWiredPopNextTx(&sp.out_q, 10u, tx) == 0u);
+
+    // Virtual Key Guide down then up
+    const uint8_t guide_down[6] = {GIP_CMD_VIRTUAL_KEY, 0x20u, 0x01u, 0x02u,
+                                   0x01u, 0x5Bu};
+    assert(GipWiredSessionProcessRx(&sp, guide_down, sizeof(guide_down)) == 1);
+    assert(sp.init_kick_sent == 1u && sp.guide_pressed == 1u);
+    const uint8_t guide_up[6] = {GIP_CMD_VIRTUAL_KEY, 0x20u, 0x02u, 0x02u,
+                                 0x00u, 0x5Bu};
+    assert(GipWiredSessionProcessRx(&sp, guide_up, sizeof(guide_up)) == 1);
+    assert(sp.guide_pressed == 0u);
+
+    // Unchunked IDENTIFY triggers POWER + LED + AUTH + RUMBLE_SETUP for Spectra
+    const uint8_t id_spectra[4] = {GIP_CMD_IDENTIFY, 0x20u, 0x03u, 0x00u};
+    assert(GipWiredSessionProcessRx(&sp, id_spectra, sizeof(id_spectra)) == 1);
+    assert(sp.handshake_ready == 1u);
+    assert(GipWiredPopNextTx(&sp.out_q, 20u, tx) == 5u && tx[0] == GIP_CMD_POWER);
+    assert(GipWiredPopNextTx(&sp.out_q, 20u, tx) == 5u && tx[0] == GIP_CMD_POWER);
+    assert(GipWiredPopNextTx(&sp.out_q, 20u, tx) == 7u && tx[0] == GIP_CMD_LED);
+    assert(GipWiredPopNextTx(&sp.out_q, 20u, tx) == 6u && tx[0] == GIP_CMD_AUTHENTICATE);
+    assert(GipWiredPopNextTx(&sp.out_q, 20u, tx) == 13u && tx[0] == GIP_CMD_RUMBLE);
+    assert(GipWiredPopNextTx(&sp.out_q, 20u, tx) == 0u);
+
+    // Rumble queue rate-limit (100ms), deduplication, proto priority, and zero-stop
+    GipWiredQueueRumble(&sp.out_q, 0xFFFFu, 0x8000u);
+    assert(GipWiredPopNextTx(&sp.out_q, 100u, tx) == 13u);
+    assert(tx[0] == GIP_CMD_RUMBLE && tx[8] == 100u && tx[9] == 50u);
+    // Identical rumble within 100ms -> dropped / rate-limited
+    GipWiredQueueRumble(&sp.out_q, 0x4000u, 0x4000u);
+    assert(GipWiredPopNextTx(&sp.out_q, 150u, tx) == 0u);
+    // Protocol ACK preempts pending rumble immediately
+    const uint8_t prio[4] = {GIP_CMD_IDENTIFY, 0x20u, 0x09u, 0x00u};
+    assert(GipWiredQueueProto(&sp.out_q, prio, 4u) == 1);
+    assert(GipWiredPopNextTx(&sp.out_q, 160u, tx) == 4u && tx[0] == GIP_CMD_IDENTIFY);
+    // Stop rumble (0, 0) honored after 20ms stop interval even within 100ms window
+    GipWiredQueueRumble(&sp.out_q, 0u, 0u);
+    assert(GipWiredPopNextTx(&sp.out_q, 160u, tx) == 13u && tx[8] == 0u && tx[9] == 0u);
+  }
+
+  // 34. UnifiedHooks multi-module chaining & disjoint context isolation
+  {
+    HubHooksInit();
+    uint32_t target_read[4] = {0x7D8802A6u, 0x81630000u, 0x7C641B78u, 0x90610008u};
+    uint32_t hook_xa[1] = {0x11111111u};
+    uint32_t hook_xi[1] = {0x22222222u};
+    struct hub_detour d_xa, d_xi;
+    memset(&d_xa, 0, sizeof(d_xa));
+    memset(&d_xi, 0, sizeof(d_xi));
+
+    assert(HubDetourInstall(&d_xa, "XaRead", target_read, hook_xa) == 0);
+    assert(HubDetourInstall(&d_xi, "XiRead", target_read, hook_xi) == 0);
+    assert(d_xa.installed == 1 && d_xi.installed == 1);
+    // Disjoint XAM context / controller ID ranges between XAdapter and XboxInput
+    assert(0x10000005u + 4u <= XI_CONTEXT_BASE);
+    assert(0xA7553952u + 4u <= XI_CONTROLLER_ID_BASE);
+
+    HubDetoursRemoveAll();
+    assert(d_xa.installed == 0 && d_xi.installed == 0);
+    assert(target_read[0] == 0x7D8802A6u);
+    assert(target_read[3] == 0x90610008u);
+  }
+
+  // 35. Cold-boot multi-device K_UNRECOGNIZED handoff & GIP 0xFF/0x47 recovery
+  {
+    assert(usb_boot::IsUnclaimedControllerInterface(true, 0xFFu, 0x5Du));
+    assert(usb_boot::IsUnclaimedControllerInterface(true, 0xFFu, 0x47u));
+    assert(!usb_boot::IsUnclaimedControllerInterface(false, 0xFFu, 0x47u));
+    assert(!usb_boot::IsUnclaimedControllerInterface(true, 0x01u, 0x02u));
+
+    // Wired Series / Xbox One GIP pad (0xFF/0x47) resets on Tier 3 even when
+    // USB Audio DAC playback is already active, unless claimed or same audio.
+    assert(usb_boot::ShouldResetBootPort(0x00u, 0x00u, 2, true, false, false,
+                                         0x00u, true, 0xFFu, 0x47u));
+    assert(!usb_boot::ShouldResetBootPort(0x00u, 0x00u, 2, true, false, true,
+                                          0x00u, true, 0xFFu, 0x47u));
+    assert(!usb_boot::ShouldResetBootPort(0x00u, 0x00u, 2, true, true, false,
+                                          0x00u, true, 0xFFu, 0x47u));
+    assert(usb_boot::IsUnclaimedHubChildCandidate(false, false, true, 0xFFu,
+                                                  0x47u));
+
+    // HasOtherUnrecognizedHubOrPort:
+    const unsigned long long kOhciRoot = 0x80201000ull;
+    const unsigned long long kEhciRoot = 0x80302000ull;
+    unsigned long long hubs[20] = {0};
+    unsigned bits[20] = {0};
+
+    // a) Empty table -> false
+    assert(!usb_boot::HasOtherUnrecognizedHubOrPort(kOhciRoot, 1u, hubs, bits,
+                                                   20u));
+
+    // b) Single OHCI DAC only on port 1 -> false (Tier 1 safe to reset alone)
+    hubs[0] = kOhciRoot;
+    bits[0] = (1u << 1);
+    assert(!usb_boot::HasOtherUnrecognizedHubOrPort(kOhciRoot, 1u, hubs, bits,
+                                                   20u));
+
+    // c) Sibling unrecognized port on the same OHCI root hub -> true (yield to Tier 2)
+    bits[0] = (1u << 1) | (1u << 3);
+    assert(usb_boot::HasOtherUnrecognizedHubOrPort(kOhciRoot, 1u, hubs, bits,
+                                                  20u));
+
+    // d) OHCI DAC on port 1 + EHCI Xbox Wireless Adapter (045E:02FE) -> true
+    bits[0] = (1u << 1);
+    hubs[1] = kEhciRoot;
+    bits[1] = (1u << 0);
+    assert(usb_boot::HasOtherUnrecognizedHubOrPort(kOhciRoot, 1u, hubs, bits,
+                                                  20u));
   }
   printf("ALL_HOST_TESTS_PASSED\n");
   return 0;

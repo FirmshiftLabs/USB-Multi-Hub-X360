@@ -28,6 +28,7 @@ COMMON_FLAGS=(
   "-I$ROOT_DIR/include"
   "-I$ROOT_DIR/src/xadapter"
   "-I$ROOT_DIR/src/usbaudio"
+  "-I$ROOT_DIR/src/xboxinput"
 )
 
 CFLAGS=(
@@ -56,6 +57,8 @@ C_SRCS=(
   src/compat/softfp_ppc.c
   src/unified_hooks.c
   src/secpatch/secpatch.c
+  src/xboxinput/gip_wired.c
+  src/xboxinput/xboxinput_module.c
   src/xadapter/xadapter_module.c
   src/xadapter/platform_360.c
   src/xadapter/xinput_360.c
