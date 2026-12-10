@@ -6,6 +6,7 @@
 extern "C" {
 #endif
 
+int UsbAudioInstallHooksInDllMain(void* module_handle);
 int UsbAudioModuleInit(void* module_handle);
 void UsbAudioModuleShutdown(void);
 int UsbAudioHasActiveDevice(void);

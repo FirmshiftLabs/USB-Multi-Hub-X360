@@ -17,6 +17,8 @@
 #include "hub_config.h"
 #include "storage_gate.h"
 #include "usbaudio_module.h"
+#include "xadapter_module.h"
+#include "xboxinput_module.h"
 
 extern "C" void ua_thunk_add_device_complete(void);
 extern "C" void ua_thunk_remove_device_complete(void);
@@ -111,6 +113,12 @@ struct DeviceHandle {
   DriverExtension* driver;
 };
 
+static bool IsNodeClaimedByAnyDriver(const DeviceHandle* node) {
+  return node && usb_boot::IsNodeClaimedByAnyDriver(
+                     node->driver != 0, XboxInputOwnsDeviceNode(node) != 0,
+                     XaOwnsDeviceNode(node) != 0);
+}
+
 // Retail XAM 21256 keeps one 0x40-byte device-binding record per player.
 // Category zero remains the controller association; category one is the
 // active chat route switched by an original wireless headset's quadrant
@@ -185,6 +193,7 @@ static PowerPcDetour g_voice_battery_detour;
 static XamUserBindDeviceCallbackFn g_bind_device = 0;
 static XamUserGetDeviceContextFn g_get_device_context = 0;
 static volatile LONG g_voice_binding_active = 0;
+static volatile LONG g_ua_hooks_armed = 0;
 static BYTE g_voice_binding_user = 0xFF;
 static DWORD g_voice_binding_retry_at = 0;
 static DWORD g_displaced_voice_context = 0;
@@ -205,6 +214,9 @@ static DWORD g_boot_reset_done_masks[4] = {0, 0, 0, 0};
 static BOOL XamVoiceHeadsetPresentHook(void* handle) {
   XamVoiceHeadsetPresentFn original =
       g_voice_present_detour.Original<XamVoiceHeadsetPresentFn>();
+  if (__atomic_load_n(&g_ua_hooks_armed, __ATOMIC_ACQUIRE) == 0) {
+    return original ? original(handle) : FALSE;
+  }
   if (original && original(handle)) return TRUE;
   return AudioMicrophoneAvailable();
 }
@@ -215,6 +227,9 @@ static LONG XamVoiceSubmitPacketHook(void* handle, DWORD direction,
       g_voice_present_detour.Original<XamVoiceHeadsetPresentFn>();
   XamVoiceSubmitPacketFn submit =
       g_voice_submit_detour.Original<XamVoiceSubmitPacketFn>();
+  if (__atomic_load_n(&g_ua_hooks_armed, __ATOMIC_ACQUIRE) == 0) {
+    return submit ? submit(handle, direction, packet) : (LONG)0x80004005;
+  }
   // A category-1 virtual binding makes the original presence query succeed,
   // but it has no radio hardware from which XVoiced can obtain packets. Feed
   // that binding from USB; before it is active, preserve native arbitration.
@@ -229,7 +244,8 @@ static LONG XamVoiceGetBatteryStatusHook(DWORD user, DWORD* status) {
   // The virtual headset is USB-powered and therefore always available at
   // full charge. XAM/XVoiced use the same four-level value as XInput, where
   // 3 is full. Do not alter battery reporting for any native voice device.
-  if (status && g_voice_binding_active && user == g_voice_binding_user) {
+  if (__atomic_load_n(&g_ua_hooks_armed, __ATOMIC_ACQUIRE) != 0 &&
+      status && g_voice_binding_active && user == g_voice_binding_user) {
     *status = 3;
     return 0;
   }
@@ -385,24 +401,6 @@ static bool InNodePool(const BYTE* pool, const void* address) {
   const BYTE* value = (const BYTE*)address;
   return pool && value >= pool && value < pool + kNodePoolBytes &&
          (((DWORD)(value - pool) & 0x0F) == 0);
-}
-
-static bool HasSupportedPlayback(const BYTE* configuration) {
-  if (!configuration || configuration[0] < 9 ||
-      configuration[1] != 2) {
-    return false;
-  }
-  const WORD total = ReadWord(configuration + 2);
-  if (total < configuration[0] || total > 0x400) return false;
-
-  uac::Format formats[32];
-  size_t count = 0;
-  if (uac::Discover(configuration, total, formats, 32, &count) != uac::kOk)
-    return false;
-  for (size_t index = 0; index < count; ++index) {
-    if (uac::SupportedFullSpeedPlayback(formats[index])) return true;
-  }
-  return false;
 }
 
 static bool ValidateResetRoutine() {
@@ -599,7 +597,7 @@ static bool IsHubDeviceNode(const BYTE* pool, DeviceHandle* device,
   const bool same_audio =
       HasActiveAudioMatch(device, ifd, attached_audio, controller);
   return usb_boot::IsExternalHubNodeCandidate(
-      same_audio, device->driver != 0, ifd != 0,
+      same_audio, IsNodeClaimedByAnyDriver(device), ifd != 0,
       ifd ? ifd->interface_class : 0, UnrecognizedPortMaskForHub(device) != 0u);
 }
 
@@ -641,7 +639,7 @@ static void MaybeMarkSingleUnconfiguredRootHubPort(const BYTE* pool,
         QueryNodeInterfaceDescriptorOnDpc(only_dev, controller);
     const bool same_audio =
         HasActiveAudioMatch(only_dev, ifd, attached_audio, controller);
-    if (only_dev->driver == 0 && !ifd && !same_audio) {
+    if (!IsNodeClaimedByAnyDriver(only_dev) && !ifd && !same_audio) {
       g_boot_unrec_masks[controller] |= (1u << only_port);
     }
   }
@@ -690,7 +688,7 @@ static void InspectHubSubtreeForBootRecovery(const BYTE* pool,
       *out_active_audio = true;
     }
     if (usb_boot::IsUnclaimedHubChildCandidate(
-            child->driver != 0, child_same_audio, cifd != 0,
+            IsNodeClaimedByAnyDriver(child), child_same_audio, cifd != 0,
             cifd ? cifd->interface_class : 0,
             cifd ? cifd->interface_subclass : 0)) {
       *out_unclaimed_xinput = true;
@@ -778,7 +776,7 @@ static void SnapshotTier3OhciOnDpc(void* context) {
       Tier3PortSnapshot& ps = cs.ports[port];
       ps.present = true;
       ps.device = device;
-      ps.has_driver = (device->driver != 0);
+      ps.has_driver = IsNodeClaimedByAnyDriver(device);
       UsbInterfaceDescriptor* ifd =
           QueryNodeInterfaceDescriptorOnDpc(device, controller);
       ps.has_ifd = (ifd != 0);
@@ -854,12 +852,22 @@ static bool WaitForPlaybackAttach(DWORD max_wait_ms) {
 
 // Tier 1: Strict context+0x60 single-target root-port reset for standalone
 // USB DACs whose cached configuration descriptor exposes UAC playback.
-struct Tier1ProbeResult {
+// DPC only captures candidate pointers & raw config bytes (<= 0x400) so stack
+// stays minimal; UAC parsing runs at PASSIVE_LEVEL in TryResetTier1CachedConfig.
+struct Tier1ControllerCandidate {
   DeviceHandle* selected;
   DeviceHandle* selected_root;
   DWORD selected_controller;
   DWORD selected_port;
-  DWORD matches;
+  DWORD ambiguous_count;
+  bool unambiguous_single;
+  WORD config_length;
+  BYTE config_bytes[0x400];
+};
+
+struct Tier1ProbeResult {
+  Tier1ControllerCandidate candidates[4];
+  DWORD candidate_count;
   volatile LONG completed;
 };
 
@@ -870,21 +878,22 @@ static void ProbeTier1CachedConfigOnDpc(void* context) {
     return;
   }
 
-  DeviceHandle* selected = 0;
-  DeviceHandle* selected_root = 0;
-  BYTE* selected_hcd = 0;
-  DWORD selected_controller = 0;
-  DWORD selected_port = 0;
-  DWORD matches = 0;
-
+  out->candidate_count = 0;
   for (DWORD controller = 0; controller < 4; ++controller) {
     BYTE* hcd = ((BYTE**)kUsbHcdTable)[controller];
     BYTE* context_ptr = ((BYTE**)kUsbDeviceStateTable)[controller];
     if (!hcd || !(hcd[0x96] & 2) || !context_ptr ||
         *(BYTE**)context_ptr != hcd ||
         *(DWORD*)(context_ptr + 4) != 0 || *(DWORD*)(context_ptr + 8) != 0 ||
-        context_ptr[0x27A] != controller || context_ptr[0x27E] != 0 ||
-        !HasSupportedPlayback(context_ptr + 0x60)) {
+        context_ptr[0x27A] != controller || context_ptr[0x27E] != 0) {
+      continue;
+    }
+    const BYTE* cfg = context_ptr + 0x60;
+    if (cfg[0] < 9u || cfg[1] != 2u) {
+      continue;
+    }
+    const WORD cfg_total = ReadWord(cfg + 2);
+    if (cfg_total < cfg[0] || cfg_total > 0x400u) {
       continue;
     }
     DeviceHandle* root = g_get_root_hub_device_node(controller);
@@ -900,6 +909,7 @@ static void ProbeTier1CachedConfigOnDpc(void* context) {
          cached_pid == 0x02AAu)) {
       continue;
     }
+
     DeviceHandle* hub_device = 0;
     DWORD hub_port = 0;
     DWORD hub_matches = 0;
@@ -915,14 +925,16 @@ static void ProbeTier1CachedConfigOnDpc(void* context) {
       hub_device = device;
       hub_port = port;
     }
-    if (hub_matches == 1) {
-      ++matches;
-      selected = hub_device;
-      selected_root = root;
-      selected_hcd = hcd;
-      selected_controller = controller;
-      selected_port = hub_port;
-    } else if (hub_matches > 1) {
+    if (hub_matches == 0u) continue;
+
+    DeviceHandle* cand_dev = 0;
+    DWORD cand_port = 0;
+    DWORD cand_ambig = 0;
+    if (hub_matches == 1u) {
+      cand_dev = hub_device;
+      cand_port = hub_port;
+      cand_ambig = 1u;
+    } else {
       const DWORD unrec_mask = UnrecognizedPortMaskForHub(root);
       DeviceHandle* unrec_device = 0;
       DWORD unrec_port = 0;
@@ -940,31 +952,31 @@ static void ProbeTier1CachedConfigOnDpc(void* context) {
         unrec_device = device;
         unrec_port = port;
       }
-      if (unrec_matches == 1) {
-        ++matches;
-        selected = unrec_device;
-        selected_root = root;
-        selected_hcd = hcd;
-        selected_controller = controller;
-        selected_port = unrec_port;
+      if (unrec_matches == 1u) {
+        cand_dev = unrec_device;
+        cand_port = unrec_port;
+        cand_ambig = 1u;
       } else {
-        matches += hub_matches;
+        cand_ambig = hub_matches;
       }
     }
-  }
 
-  BYTE* pool = selected_hcd ? *(BYTE**)(selected_hcd + 0x40) : 0;
-  if (matches == 1 && selected && selected_root &&
-      InNodePool(pool, selected) && InNodePool(pool, selected_root) &&
-      g_get_port_device_node(selected_root, selected_port) == selected &&
-      RootHubTargetIsUnambiguous(selected_root, selected, selected_port)) {
-    out->selected = selected;
-    out->selected_root = selected_root;
-    out->selected_controller = selected_controller;
-    out->selected_port = selected_port;
-    out->matches = 1;
-  } else {
-    out->matches = 0;
+    if (out->candidate_count >= 4u) break;
+    Tier1ControllerCandidate* cand = &out->candidates[out->candidate_count++];
+    cand->selected = cand_dev;
+    cand->selected_root = root;
+    cand->selected_controller = controller;
+    cand->selected_port = cand_port;
+    cand->ambiguous_count = cand_ambig;
+    cand->config_length = cfg_total;
+    memcpy(cand->config_bytes, cfg, cfg_total);
+
+    BYTE* pool = *(BYTE**)(hcd + 0x40);
+    cand->unambiguous_single =
+        (cand_ambig == 1u && cand_dev && root &&
+         InNodePool(pool, cand_dev) && InNodePool(pool, root) &&
+         g_get_port_device_node(root, cand_port) == cand_dev &&
+         RootHubTargetIsUnambiguous(root, cand_dev, cand_port));
   }
   out->completed = 1;
 }
@@ -975,7 +987,24 @@ static bool TryResetTier1CachedConfig(DWORD pass, DWORD unrec_entries) {
   Tier1ProbeResult probe;
   memset(&probe, 0, sizeof(probe));
   if (UsbTransportRunUnattached(ProbeTier1CachedConfigOnDpc, &probe) < 0 ||
-      !probe.completed || probe.matches != 1 || !probe.selected_root) {
+      !probe.completed || probe.candidate_count == 0) {
+    return false;
+  }
+
+  DWORD matches = 0;
+  const Tier1ControllerCandidate* chosen = 0;
+  for (DWORD i = 0; i < probe.candidate_count && i < 4u; ++i) {
+    const Tier1ControllerCandidate& c = probe.candidates[i];
+    if (!uac::HasSupportedPlaybackConfig(c.config_bytes, c.config_length)) {
+      continue;
+    }
+    matches += c.ambiguous_count;
+    if (c.unambiguous_single) {
+      chosen = &c;
+    }
+  }
+  if (matches != 1u || !chosen || !chosen->unambiguous_single ||
+      !chosen->selected_root) {
     return false;
   }
 
@@ -994,20 +1023,20 @@ static bool TryResetTier1CachedConfig(DWORD pass, DWORD unrec_entries) {
     table_bits[i] = (unsigned)bits;
   }
   if (usb_boot::HasOtherUnrecognizedHubOrPort(
-          (unsigned long long)(uintptr_t)probe.selected_root,
-          (unsigned)probe.selected_port, table_hubs, table_bits,
+          (unsigned long long)(uintptr_t)chosen->selected_root,
+          (unsigned)chosen->selected_port, table_hubs, table_bits,
           kUnrecognizedCount)) {
     return false;
   }
 
-  g_boot_reset_done_masks[probe.selected_controller] |=
-      (1u << probe.selected_port);
+  g_boot_reset_done_masks[chosen->selected_controller] |=
+      (1u << chosen->selected_port);
   HubBootUsbLock();
-  ((ResetRootHubPortFn)kResetRootHubPort)(probe.selected_root,
-                                          probe.selected_port);
+  ((ResetRootHubPortFn)kResetRootHubPort)(chosen->selected_root,
+                                          chosen->selected_port);
   HubBootUsbUnlock();
   const bool attached = WaitForPlaybackAttach(2000u);
-  DiagnosticsBootScan(pass, 1, unrec_entries, probe.selected_port & 0xFFu,
+  DiagnosticsBootScan(pass, 1, unrec_entries, chosen->selected_port & 0xFFu,
                       attached ? 1u : 0u);
   return true;
 }
@@ -1323,9 +1352,11 @@ static void RecordDevice(DeviceHandle* handle, int status,
 }
 
 static int AddDeviceCompleteHook(DeviceHandle* handle, int status) {
+  // When unarmed (pre-boot settle or EnableUsbAudio=0), pass through 100%.
   // The first compatible playback interface owns the only plugin slot. A
   // secondary DAC/interface is left entirely to the kernel's normal path.
-  if (status == 0)
+  if (__atomic_load_n(&g_ua_hooks_armed, __ATOMIC_ACQUIRE) == 0 ||
+      status == 0)
     return g_add_detour.Original<AddDeviceCompleteFn>()(handle, status);
 
   AudioProfile profile;
@@ -1385,6 +1416,10 @@ static void DeviceRearmComplete() {
 }
 
 static LONG RemoveDeviceCompleteHook(DeviceHandle* handle) {
+  if (__atomic_load_n(&g_ua_hooks_armed, __ATOMIC_ACQUIRE) == 0 &&
+      g_playback_handle == 0) {
+    return g_remove_detour.Original<RemoveDeviceCompleteFn>()(handle);
+  }
   if (handle && g_device_gate.BeginRemoval(handle)) {
     UsbRemoveCompleteRoutine remove_complete =
         (UsbRemoveCompleteRoutine)
@@ -1545,10 +1580,11 @@ DWORD ua_notify_worker(void* arg) {
 
 }  // extern "C"
 
+static int g_ua_hooks_prepared = 0;
 static int g_ua_initialized = 0;
 
-int UsbAudioModuleInit(void* module) {
-  if (g_ua_initialized) return 1;
+int UsbAudioInstallHooksInDllMain(void* module) {
+  if (g_ua_hooks_prepared) return 1;
   if (!HubIsSupported17559Kernel(HubGetKernelBuild(), HubIsDevkit())) {
     return 0;
   }
@@ -1613,6 +1649,10 @@ int UsbAudioModuleInit(void* module) {
   g_get_interface_descriptor =
       (GetInterfaceDescriptorFn)kGetInterfaceDescriptor;
   if (!UsbTransportInitialize(&g_audio_api)) return 0;
+
+  // Keep all 5 hooks pass-through until storage settles & EnableUsbAudio == 1.
+  InterlockedExchange(&g_ua_hooks_armed, 0);
+
   g_add_detour = PowerPcDetour((void*)g_add_device_complete,
                                (const void*)ua_thunk_add_device_complete);
   g_remove_detour = PowerPcDetour((void*)g_remove_device_complete,
@@ -1646,32 +1686,48 @@ int UsbAudioModuleInit(void* module) {
     }
   }
 
+  g_ua_hooks_prepared = 1;
+  return 1;
+}
+
+int UsbAudioModuleInit(void* module) {
+  if (g_ua_initialized) return 1;
+  if (!g_ua_hooks_prepared && !UsbAudioInstallHooksInDllMain(module)) {
+    return 0;
+  }
+
+  InterlockedExchange(&g_ua_hooks_armed, 1);
   StartWorker((PVOID)ua_thunk_settings_worker, THREAD_PRIORITY_BELOW_NORMAL,
               false);
   if (!StartWorker((PVOID)ua_thunk_audio_worker, THREAD_PRIORITY_ABOVE_NORMAL,
                    false)) {
-    g_add_detour.Remove();
-    g_remove_detour.Remove();
+    InterlockedExchange(&g_ua_hooks_armed, 0);
     return 0;
   }
   StartWorker((PVOID)ua_thunk_notify_worker, THREAD_PRIORITY_BELOW_NORMAL,
               true);
-  RemoteVolumeInitialize(kernel);
+  HANDLE kernel = GetModuleHandleA("xboxkrnl.exe");
+  if (kernel) RemoteVolumeInitialize(kernel);
   g_ua_initialized = 1;
   return 1;
 }
 
 void UsbAudioModuleShutdown(void) {
-  if (!g_ua_initialized) return;
-  g_ua_initialized = 0;
-  UnbindVirtualVoiceHeadset();
-  RemoteVolumeShutdown();
-  GuideUiShutdown();
-  g_voice_battery_detour.Remove();
-  g_voice_submit_detour.Remove();
-  g_voice_present_detour.Remove();
-  g_add_detour.Remove();
-  g_remove_detour.Remove();
+  InterlockedExchange(&g_ua_hooks_armed, 0);
+  if (g_ua_initialized) {
+    g_ua_initialized = 0;
+    UnbindVirtualVoiceHeadset();
+    RemoteVolumeShutdown();
+    GuideUiShutdown();
+  }
+  if (g_ua_hooks_prepared) {
+    g_ua_hooks_prepared = 0;
+    g_voice_battery_detour.Remove();
+    g_voice_submit_detour.Remove();
+    g_voice_present_detour.Remove();
+    g_add_detour.Remove();
+    g_remove_detour.Remove();
+  }
 }
 
 int UsbAudioHasActiveDevice(void) {

@@ -917,7 +917,7 @@ int main(void) {
 
   // 22. Boot storage settle gate, NTP jump resilience & HDD-less USB-only routing
   {
-    assert(strcmp(HUB_VERSION_STRING, "0.3.0") == 0);
+    assert(strcmp(HUB_VERSION_STRING, "0.3.0-rc2") == 0);
     struct HubBootSettleState st;
     HubBootSettleInit(&st, 1000u, 0x82000000u);
     // Blocked before 8000ms attach window
@@ -1436,7 +1436,7 @@ int main(void) {
 
   // 30. v0.3.0 INI options, Kernel 17559 Guard, & XInputCapsPatch validator
   {
-    assert(strcmp(HUB_VERSION_STRING, "0.3.0") == 0);
+    assert(strcmp(HUB_VERSION_STRING, "0.3.0-rc2") == 0);
 
     struct hub_config cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -1717,6 +1717,62 @@ int main(void) {
     bits[1] = (1u << 0);
     assert(usb_boot::HasOtherUnrecognizedHubOrPort(kOhciRoot, 1u, hubs, bits,
                                                   20u));
+  }
+
+  // 36. v0.3.0-rc2 node ownership guard & PASSIVE_LEVEL playback config check
+  {
+    // IsNodeClaimedByAnyDriver across all 8 truth-table combinations
+    assert(!usb_boot::IsNodeClaimedByAnyDriver(false, false, false));
+    assert(usb_boot::IsNodeClaimedByAnyDriver(true, false, false));
+    assert(usb_boot::IsNodeClaimedByAnyDriver(false, true, false));
+    assert(usb_boot::IsNodeClaimedByAnyDriver(false, false, true));
+    assert(usb_boot::IsNodeClaimedByAnyDriver(true, true, false));
+    assert(usb_boot::IsNodeClaimedByAnyDriver(true, false, true));
+    assert(usb_boot::IsNodeClaimedByAnyDriver(false, true, true));
+    assert(usb_boot::IsNodeClaimedByAnyDriver(true, true, true));
+
+    // XboxInput-owned OHCI GIP 0xFF/0x47 node (node->driver == NULL) is
+    // protected from Tier 3 direct port reset and hub child reset.
+    const bool claimed_by_xi =
+        usb_boot::IsNodeClaimedByAnyDriver(false, true, false);
+    assert(claimed_by_xi);
+    assert(!usb_boot::ShouldResetBootPort(0x04u, 0x00u, 2, false, false,
+                                          claimed_by_xi, 0x00u, true, 0xFFu,
+                                          0x47u));
+    assert(!usb_boot::IsUnclaimedHubChildCandidate(claimed_by_xi, false, true,
+                                                   0xFFu, 0x47u));
+
+    // HasSupportedPlaybackConfig boundary & descriptor validation
+    const uint8_t valid_uac1_cfg[] = {
+        9, 2, 0x3F, 0, 2, 1, 0, 0x80, 50,
+        9, 4, 0, 0, 0, 1, 1, 0, 0,
+        9, 4, 1, 0, 0, 1, 2, 0, 0,
+        9, 4, 1, 1, 1, 1, 2, 0, 0,
+        7, 0x24, 1, 1, 1, 1, 0,
+        11, 0x24, 2, 1, 2, 2, 16, 1, 0x80, 0xBB, 0x00,
+        9, 5, 0x01, 0x09, 0xC8, 0, 1, 0, 0,
+    };
+    assert(uac::HasSupportedPlaybackConfig(valid_uac1_cfg,
+                                           sizeof(valid_uac1_cfg)));
+    // Truncated buffer (< wTotalLength) -> false
+    assert(!uac::HasSupportedPlaybackConfig(valid_uac1_cfg,
+                                            sizeof(valid_uac1_cfg) - 1u));
+    // Wrong descriptor type (not CONFIGURATION = 2) -> false
+    uint8_t bad_type[64];
+    memcpy(bad_type, valid_uac1_cfg, sizeof(valid_uac1_cfg));
+    bad_type[1] = 4u;
+    assert(!uac::HasSupportedPlaybackConfig(bad_type, sizeof(valid_uac1_cfg)));
+    // wTotalLength > 0x400 -> false
+    uint8_t oversized[64];
+    memcpy(oversized, valid_uac1_cfg, sizeof(valid_uac1_cfg));
+    oversized[2] = 0x01u;
+    oversized[3] = 0x04u;  // 0x0401 = 1025
+    assert(!uac::HasSupportedPlaybackConfig(oversized, 0x401u));
+    // Non-audio HID/gamepad descriptor -> false
+    const uint8_t non_audio[18] = {9, 2, 18, 0, 1, 1, 0, 0x80, 50,
+                                   9, 4, 0, 0, 2, 0xFF, 0x47, 0xD0, 0};
+    assert(!uac::HasSupportedPlaybackConfig(non_audio, sizeof(non_audio)));
+    assert(!uac::HasSupportedPlaybackConfig(NULL, 64u));
   }
   printf("ALL_HOST_TESTS_PASSED\n");
   return 0;

@@ -4,6 +4,12 @@
 
 namespace usb_boot {
 
+inline bool IsNodeClaimedByAnyDriver(bool kernel_has_driver,
+                                     bool xboxinput_owns,
+                                     bool xadapter_owns) {
+  return kernel_has_driver || xboxinput_owns || xadapter_owns;
+}
+
 inline bool IsUnclaimedControllerInterface(bool has_if_desc,
                                            unsigned char if_class,
                                            unsigned char if_subclass) {

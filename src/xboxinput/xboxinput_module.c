@@ -37,7 +37,6 @@
 #define ADDR_XamUserBind         0x816D9060u
 #define ORD_XInputdReadState     486u /* xboxkrnl.exe */
 #define ORD_UsbdTitleDriverResetAllUnrecognizedPorts 890u /* xboxkrnl.exe */
-#define ORD_XamInputGetCapabilities   400u /* xam.xex */
 #define ORD_XamInputSetState          402u /* xam.xex */
 #define ORD_XamInputGetCapabilitiesEx 685u /* xam.xex */
 
@@ -160,7 +159,6 @@ uint32_t XiXamThread(void* context);
 long XiReadStateHook(uint32_t ctx, uint32_t* packet,
                      struct xi_xinput_gamepad* out, int* unk);
 uint32_t XiCapsExHook(uint32_t unk, uint32_t user, uint32_t flags, void* caps);
-uint32_t XiCapsHook(uint32_t user, uint32_t flags, void* caps);
 uint32_t XiSetStateHook(uint32_t user, uint32_t flags, void* state, uint8_t amp,
                         uint8_t freq, uint8_t off);
 
@@ -201,20 +199,18 @@ static volatile uint32_t g_xi_driver_linked;
 static volatile uint32_t g_xi_driver_running;
 static volatile uint32_t g_xi_xam_running;
 static volatile uint32_t g_xi_hooks_ready;
-static volatile uint32_t g_xi_on[4] = {1u, 1u, 1u, 1u};
+static volatile uint32_t g_xi_on[3] = {1u, 1u, 1u};
 static uint8_t* g_xi_rescan_ctx;
 
 typedef long (*xi_read_state_t)(uint32_t ctx, uint32_t* packet,
                                 struct xi_xinput_gamepad* out, int* unk);
 typedef uint32_t (*xi_caps_ex_t)(uint32_t unk, uint32_t user, uint32_t flags,
                                  void* caps);
-typedef uint32_t (*xi_caps_t)(uint32_t user, uint32_t flags, void* caps);
 typedef uint32_t (*xi_set_state_t)(uint32_t user, uint32_t flags, void* state,
                                    uint8_t amp, uint8_t freq, uint8_t off);
 
 static struct hub_detour g_xi_d_read;
 static struct hub_detour g_xi_d_caps_ex;
-static struct hub_detour g_xi_d_caps;
 static struct hub_detour g_xi_d_set;
 
 static void xi_sleep_ms(unsigned int ms) {
@@ -525,14 +521,7 @@ XI_BODY void XiAddDeviceC(void* node) {
       node, USBD_TYPE_INTERRUPT, prof->ep_out, 64, 4, &s->out_xfer);
 
   if (s->open_status[0] < 0 || s->open_status[1] < 0 || s->open_status[2] < 0) {
-    s->removing = node;
     s->gone = 1u;
-    s->close_step = 0u;
-    for (int i = 2; i >= 0; --i) {
-      if (s->open_status[i] >= 0) {
-        memset(&s->close_xfers[2 - i], 0, sizeof(s->close_xfers[2 - i]));
-      }
-    }
   }
 
   GipWiredSessionInit(&s->sess, prof);
@@ -672,26 +661,12 @@ XI_BODY uint32_t XiCapsExHookC(uint32_t unk, uint32_t user, uint32_t flags,
   return ERROR_SUCCESS;
 }
 
-XI_BODY uint32_t XiCapsHookC(uint32_t user, uint32_t flags, void* caps) {
-  uint32_t status = ((xi_caps_t)g_xi_d_caps.trampoline)(user, flags, caps);
-  if (status != ERROR_DEVICE_NOT_CONNECTED || !caps || !g_xi_on[2]) {
-    return status;
-  }
-  struct xi_slot* s = xi_slot_by_user(user);
-  if (!s) return status;
-  uint8_t* c = (uint8_t*)caps;
-  memset(c, 0, 20u);
-  c[0] = 1u;
-  c[1] = 1u;
-  return ERROR_SUCCESS;
-}
-
 XI_BODY uint32_t XiSetStateHookC(uint32_t user, uint32_t flags, void* state,
                                  uint8_t amp, uint8_t freq, uint8_t off) {
   uint32_t status =
       ((xi_set_state_t)g_xi_d_set.trampoline)(user, flags, state, amp, freq,
                                               off);
-  if (!g_xi_on[3]) return status;
+  if (!g_xi_on[2]) return status;
   struct xi_slot* s = xi_slot_by_user(user);
   if (!s) return status;
   if (state) {
@@ -800,11 +775,9 @@ static int xi_ensure_hooks_installed(void) {
 
   void* fn_read = NULL;
   void* fn_caps_ex = NULL;
-  void* fn_caps = NULL;
   void* fn_set = NULL;
   XexGetProcedureAddress(krnl, ORD_XInputdReadState, &fn_read);
   XexGetProcedureAddress(xam, ORD_XamInputGetCapabilitiesEx, &fn_caps_ex);
-  XexGetProcedureAddress(xam, ORD_XamInputGetCapabilities, &fn_caps);
   XexGetProcedureAddress(xam, ORD_XamInputSetState, &fn_set);
   if (!fn_read || !fn_caps_ex || !fn_set) return 0;
 
@@ -842,22 +815,14 @@ static int xi_ensure_hooks_installed(void) {
     HubDetourRemove(&g_xi_d_read);
     return 0;
   }
-  if (fn_caps &&
-      HubDetourInstall(&g_xi_d_caps, "XiCaps", fn_caps,
-                       (const void*)XiCapsHook) != 0) {
-    HubDetourRemove(&g_xi_d_caps_ex);
-    HubDetourRemove(&g_xi_d_read);
-    return 0;
-  }
   if (HubDetourInstall(&g_xi_d_set, "XiSetState", fn_set,
                        (const void*)XiSetStateHook) != 0) {
-    if (g_xi_d_caps.installed) HubDetourRemove(&g_xi_d_caps);
     HubDetourRemove(&g_xi_d_caps_ex);
     HubDetourRemove(&g_xi_d_read);
     return 0;
   }
 
-  g_xi_on[0] = g_xi_on[1] = g_xi_on[2] = g_xi_on[3] = 1u;
+  g_xi_on[0] = g_xi_on[1] = g_xi_on[2] = 1u;
   g_xi_hooks_ready = 1u;
   return 1;
 }
@@ -1177,7 +1142,7 @@ int XboxInputModuleInit(void* module_handle) {
 void XboxInputModuleShutdown(void) {
   if (!g_xi_started) return;
   g_xi_started = 0u;
-  g_xi_on[0] = g_xi_on[1] = g_xi_on[2] = g_xi_on[3] = 0u;
+  g_xi_on[0] = g_xi_on[1] = g_xi_on[2] = 0u;
 
   for (int i = 0; i < XI_MAX_SLOTS; ++i) {
     g_xi_slots[i].xpad_active = 0u;
@@ -1212,7 +1177,6 @@ void XboxInputModuleShutdown(void) {
 
   if (g_xi_hooks_ready) {
     HubDetourRemove(&g_xi_d_set);
-    HubDetourRemove(&g_xi_d_caps);
     HubDetourRemove(&g_xi_d_caps_ex);
     HubDetourRemove(&g_xi_d_read);
     g_xi_hooks_ready = 0u;
@@ -1227,4 +1191,14 @@ int XboxInputGetConnectedCount(void) {
     if (g_xi_slots[i].added && !g_xi_slots[i].gone) ++cnt;
   }
   return cnt;
+}
+
+int XboxInputOwnsDeviceNode(const void* node) {
+  if (!node) return 0;
+  for (int i = 0; i < XI_MAX_SLOTS; ++i) {
+    if (g_xi_slots[i].node == node || g_xi_slots[i].removing == node) {
+      return 1;
+    }
+  }
+  return 0;
 }

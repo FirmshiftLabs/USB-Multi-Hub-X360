@@ -11,7 +11,7 @@ extern "C" {
 #endif
 
 #ifndef HUB_VERSION_STRING
-#define HUB_VERSION_STRING "0.3.0"
+#define HUB_VERSION_STRING "0.3.0-rc2"
 #endif
 
 struct HubBootSettleState {

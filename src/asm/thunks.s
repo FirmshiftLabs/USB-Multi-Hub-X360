@@ -118,7 +118,6 @@ NV64_THUNK XiDriverThread,   XiDriverThreadC
 NV64_THUNK XiXamThread,      XiXamThreadC
 NV64_THUNK XiReadStateHook,  XiReadStateHookC
 NV64_THUNK XiCapsExHook,     XiCapsExHookC
-NV64_THUNK XiCapsHook,       XiCapsHookC
 NV64_THUNK XiSetStateHook,   XiSetStateHookC
 
 /* uint32_t xa_kcall9(const void *fn, const uint32_t args[9])

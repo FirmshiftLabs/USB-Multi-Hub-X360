@@ -14,6 +14,7 @@
 #include "secpatch.h"
 #include "unified_hooks.h"
 #include "usbaudio_module.h"
+#include "diagnostics.h"
 #include "xadapter_module.h"
 #include "xboxinput_module.h"
 
@@ -71,6 +72,11 @@ static void hub_run_cpp_constructors(void) {
   }
 }
 
+static void hub_kernel_sleep_ms(uint32_t ms) {
+  LONGLONG interval = -(LONGLONG)ms * 10000LL;
+  KeDelayExecutionThread(0, FALSE, &interval);
+}
+
 static void hub_write_unsupported_kernel_log(uint16_t build, int is_devkit) {
   char msg[256];
   int len = hub_snprintf(
@@ -111,7 +117,7 @@ static void hub_write_unsupported_kernel_log(uint16_t build, int is_devkit) {
 extern "C" DWORD HubBootstrapWorkerC(void* arg) {
   (void)arg;
   while (!HubIsUnloading() && !HubIsBootStorageSettled()) {
-    Sleep(50);
+    hub_kernel_sleep_ms(50u);
   }
   if (HubIsUnloading()) {
     InterlockedExchange(&g_bootstrap_done, 1);
@@ -129,6 +135,15 @@ extern "C" DWORD HubBootstrapWorkerC(void* arg) {
     XInputCapsPatchRevert();
   }
 
+  const DWORD cfg_mask =
+      (cfg->enable_usbd_sec_patch ? 0x01u : 0u) |
+      (cfg->enable_xinput_caps_patch ? 0x02u : 0u) |
+      (cfg->enable_usb_audio ? 0x04u : 0u) |
+      (cfg->enable_xbox_wireless_adapter ? 0x08u : 0u) |
+      (cfg->enable_xbox_input ? 0x10u : 0u);
+  DiagnosticsBootStage("hub_settled", (DWORD)cfg->kernel_build, cfg_mask);
+  DiagnosticsFlushBootNow();
+
   if (!HubIsSupported17559Kernel(cfg->kernel_build, cfg->is_devkit)) {
     hub_write_unsupported_kernel_log(cfg->kernel_build, cfg->is_devkit);
     InterlockedExchange(&g_bootstrap_done, 1);
@@ -138,27 +153,39 @@ extern "C" DWORD HubBootstrapWorkerC(void* arg) {
 
   EnterCriticalSection(&g_lifecycle_lock);
   if (!HubIsUnloading()) {
+    int xa_ok = 0;
+    int xi_ok = 0;
+    int ua_ok = 0;
     // Link USB class drivers into K_DRIVER_LIST before UsbAudio starts its boot
     // rescan so cold-boot parked adapters and wired Series pads attach together.
     if (cfg->enable_xbox_wireless_adapter) {
-      if (XaModuleInit(g_hub_module)) {
+      xa_ok = XaModuleInit(g_hub_module);
+      if (xa_ok) {
         for (int i = 0; i < 20 && !XaIsDriverLinked() && !HubIsUnloading();
              ++i) {
-          Sleep(10);
+          hub_kernel_sleep_ms(10u);
         }
       }
+      DiagnosticsBootStage("hub_xa", xa_ok ? 1u : 0u,
+                           (DWORD)XaIsDriverLinked());
     }
     if (cfg->enable_xbox_input && !HubIsUnloading()) {
-      if (XboxInputModuleInit(g_hub_module)) {
+      xi_ok = XboxInputModuleInit(g_hub_module);
+      if (xi_ok) {
         for (int i = 0;
              i < 20 && !XboxInputIsDriverLinked() && !HubIsUnloading(); ++i) {
-          Sleep(10);
+          hub_kernel_sleep_ms(10u);
         }
       }
+      DiagnosticsBootStage("hub_xi", xi_ok ? 1u : 0u,
+                           (DWORD)XboxInputIsDriverLinked());
     }
     if (cfg->enable_usb_audio && !HubIsUnloading()) {
-      UsbAudioModuleInit(g_hub_module);
+      ua_ok = UsbAudioModuleInit(g_hub_module);
     }
+    DiagnosticsBootStage("hub_ua", ua_ok ? 1u : 0u,
+                         cfg->enable_usb_audio ? 1u : 0u);
+    DiagnosticsFlushBootNow();
   }
   LeaveCriticalSection(&g_lifecycle_lock);
 
@@ -180,21 +207,24 @@ extern "C" BOOL hub_dll_main(HANDLE hModule, DWORD reason, LPVOID lpReserved) {
     struct hub_config cfg;
     HubConfigInit(hModule, &cfg);
 
-    // Phase 1 (CRITICAL): Apply synchronous RAM patches & cache flush in
-    // DllMain BEFORE any USB driver enumerates. Disk INI toggles can still
-    // revert these cleanly in HubBootstrapWorkerC right after storage settles.
+    // Phase 1 (CRITICAL): Apply synchronous RAM patches, boot snapshot, and
+    // static UsbAudio detours (armed later after storage settles) in DllMain
+    // BEFORE Dash runs multi-threaded or any USB driver enumerates.
     UsbdSecPatchInit();
     if (HubIsSupported17559Kernel(cfg.kernel_build, cfg.is_devkit)) {
       XInputCapsPatchInit();
       UsbAudioSnapshotBootUnrecTable();
+      UsbAudioInstallHooksInDllMain(hModule);
     }
 
-    // Defer disk I/O, USB detours, class drivers, and AudioWorker startup until
+    // Defer disk I/O, USB arming, class drivers, and worker startup until
     // DashLaunch -> Aurora boot/storage settlement completes (fixes BadUpdate).
     HANDLE boot_thread = NULL;
     DWORD tid = 0;
+    const DWORD kBootThreadFlags = 0x2u | ((1u << 5) << 24);
     if (NT_SUCCESS(ExCreateThread(&boot_thread, 0x8000u, &tid, NULL,
-                                  (PVOID)HubBootstrapThunk, NULL, 0x2u)) &&
+                                  (PVOID)HubBootstrapThunk, NULL,
+                                  kBootThreadFlags)) &&
         boot_thread) {
       NtClose(boot_thread);
     } else {
@@ -209,7 +239,7 @@ extern "C" BOOL hub_dll_main(HANDLE hModule, DWORD reason, LPVOID lpReserved) {
     for (int i = 0;
          i < 30 && InterlockedCompareExchange(&g_bootstrap_done, 0, 0) == 0;
          ++i) {
-      Sleep(10);
+      hub_kernel_sleep_ms(10u);
     }
     hub_init_lifecycle_lock();
     EnterCriticalSection(&g_lifecycle_lock);

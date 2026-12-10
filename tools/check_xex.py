@@ -234,6 +234,34 @@ def check_imports(xex_info):
     return len(xex_info["import_libraries"][0]["records"])
 
 
+def check_sysdll_opt_headers(xex_info):
+    headers = {}
+    for oh in xex_info.get("opt_headers", []):
+        hid = int(oh["id"], 16)
+        hval = int(oh["value"], 16)
+        headers[hid] = hval
+
+    if 0x00020104 in headers:
+        raise SystemExit(
+            f"FAIL: forbidden TLS_INFO (0x00020104) optional header present on System DLL (value=0x{headers[0x00020104]:08X})"
+        )
+    if 0x00030000 in headers:
+        raise SystemExit(
+            f"FAIL: forbidden SYSTEM_FLAGS (0x00030000) optional header present on System DLL (value=0x{headers[0x00030000]:08X})"
+        )
+    required = (0x000003FF, 0x00010100, 0x00010201, 0x000103FF)
+    missing = [f"0x{hid:08X}" for hid in required if hid not in headers]
+    if missing:
+        raise SystemExit(
+            f"FAIL: missing required System DLL optional headers {missing!r}"
+        )
+    if headers[0x00010201] != 0x91500000:
+        raise SystemExit(
+            f"FAIL: IMAGE_BASE_ADDRESS (0x00010201) = 0x{headers[0x00010201]:08X} != 0x91500000"
+        )
+    return len(xex_info.get("opt_headers", []))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--objdump", default=None, help="Path to llvm-objdump")
@@ -277,6 +305,7 @@ def main():
             "overlaps ximecore.xex at 0x91680000"
         )
 
+    opt_headers_count = check_sysdll_opt_headers(xex_info)
     krnl_imports = check_imports(xex_info)
 
     shim_fp_count = 0
@@ -288,7 +317,7 @@ def main():
         stack_frames, min_stack_frame = check_ppc64_stack_frames(dis_text)
 
     print(
-        f"OK: {args.xex.name} | flags=0x{mod_flags:08X} "
+        f"OK: {args.xex.name} | flags=0x{mod_flags:08X} opt_headers={opt_headers_count} "
         f"base=0x{base:08X} image=0x{xex_img_sz:X} pe=0x{pe_image_size:X} "
         f"(top=0x{base + pe_image_size:08X} <= 0x91680000) "
         f"krnl_data_imports={krnl_imports} ctors={ctor_count} "

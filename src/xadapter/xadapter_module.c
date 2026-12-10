@@ -1261,6 +1261,13 @@ int XaIsDriverLinked(void)
 	return g_driver_linked ? 1 : 0;
 }
 
+int XaOwnsDeviceNode(const void *node)
+{
+	if (!node)
+		return 0;
+	return (g_usb.node == node || g_removing == node) ? 1 : 0;
+}
+
 int XaModuleInit(void *module_handle)
 {
 	return xa_start(module_handle);

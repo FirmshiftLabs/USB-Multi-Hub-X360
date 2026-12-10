@@ -19,6 +19,9 @@ int XboxInputIsDriverLinked(void);
 // Returns the number of currently connected wired GIP controllers (0..4).
 int XboxInputGetConnectedCount(void);
 
+// Returns 1 if a USB device node is currently owned or being removed by XboxInput.
+int XboxInputOwnsDeviceNode(const void* node);
+
 #ifdef __cplusplus
 }
 #endif

@@ -9,6 +9,7 @@ extern "C" {
 int XaModuleInit(void* module_handle);
 void XaModuleShutdown(void);
 int XaIsDriverLinked(void);
+int XaOwnsDeviceNode(const void* node);
 
 #ifdef __cplusplus
 }

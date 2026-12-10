@@ -40,14 +40,70 @@ jobs:
             sudo ln -sf "$TARGET_XML" /usr/lib/x86_64-linux-gnu/libxml2.so.2
           fi
           if /opt/openxechain/bin/synthxex --help 2>&1 | grep -q sysdll; then
-            echo "SynthXEX already supports -t sysdll natively."
-          else
-            git clone --depth 1 https://github.com/OpenXeChain/SynthXEX.git /tmp/synthxex-build/src
-            cmake -S /tmp/synthxex-build/src -B /tmp/synthxex-build/out -DCMAKE_BUILD_TYPE=Release
-            cmake --build /tmp/synthxex-build/out -j"$(nproc)"
-            sudo cp /tmp/synthxex-build/out/synthxex /opt/openxechain/bin/synthxex-patched || \
-              sudo cp /tmp/synthxex-build/out/bin/synthxex /opt/openxechain/bin/synthxex-patched
+            echo "Found stock synthxex with -t sysdll; building pinned synthxex-patched (v0.0.5-sysdll parity) for System DLL OptHeaders..."
           fi
+          git clone https://github.com/OpenXeChain/SynthXEX.git /tmp/synthxex-build/src
+          git -C /tmp/synthxex-build/src checkout 4bda05e21e3f6384ac447f8db3103a0a15b96887
+          python3 - << 'PY'
+          from pathlib import Path
+          root = Path("/tmp/synthxex-build/src/src")
+
+          def sub(rel, old, new):
+              p = root / rel
+              s = p.read_text(encoding="utf-8")
+              assert s.count(old) == 1, (rel, old[:60], s.count(old))
+              p.write_text(s.replace(old, new), encoding="utf-8")
+
+          sub("common/datastorage.h",
+              "#define XEX_OPT_ID_IMPORT_LIBS     0x103FF\n",
+              "#define XEX_OPT_ID_IMAGE_BASE      0x10201\n#define XEX_OPT_ID_IMPORT_LIBS     0x103FF\n")
+          sig = ("int setOptHeaders(struct secInfoHeader *secInfoHeader, struct peData *peData, "
+                 "struct optHeaderEntries *optHeaderEntries, struct optHeaders *optHeaders")
+          sub("setdata/optheaders.h", sig + ");", sig + ", uint32_t moduleFlags);")
+          sub("setdata/optheaders.c", sig + ")", sig + ", uint32_t moduleFlags)")
+          sub("main.c",
+              "setOptHeaders(secInfoHeader, peData, optHeaderEntries, optHeaders)",
+              "setOptHeaders(secInfoHeader, peData, optHeaderEntries, optHeaders, xexHeader->moduleFlags)")
+          sub("setdata/optheaders.c",
+              "    optHeaderEntries->count = 4;\n",
+              "    bool isDll = (moduleFlags & XEX_MOD_FLAG_DLL) != 0;\n"
+              "\n"
+              "    optHeaderEntries->count = isDll ? 3 : 5;\n")
+          sub("setdata/optheaders.c",
+              "    optHeaderEntries->optHeaderEntry[currentHeader].dataOrOffset = secInfoHeader->staticFields.baseAddr + peData->entryPoint;\n"
+              "    currentHeader++;\n",
+              "    optHeaderEntries->optHeaderEntry[currentHeader].dataOrOffset = secInfoHeader->staticFields.baseAddr + peData->entryPoint;\n"
+              "    currentHeader++;\n"
+              "\n"
+              "    // Image base (0x10201)\n"
+              "    optHeaderEntries->optHeaderEntry[currentHeader].id = XEX_OPT_ID_IMAGE_BASE;\n"
+              "    optHeaderEntries->optHeaderEntry[currentHeader].dataOrOffset = secInfoHeader->staticFields.baseAddr;\n"
+              "    currentHeader++;\n")
+          sub("setdata/optheaders.c",
+              "    // TLS info (0x20104)\n"
+              "    optHeaderEntries->optHeaderEntry[currentHeader].id = XEX_OPT_ID_TLS_INFO;\n"
+              "    setTLSInfo(&(optHeaders->tlsInfo));\n"
+              "    currentHeader++;\n",
+              "    // TLS info (0x20104)\n"
+              "    if(!isDll)\n"
+              "    {\n"
+              "        optHeaderEntries->optHeaderEntry[currentHeader].id = XEX_OPT_ID_TLS_INFO;\n"
+              "        setTLSInfo(&(optHeaders->tlsInfo));\n"
+              "        currentHeader++;\n"
+              "    }\n")
+          sub("setdata/optheaders.c",
+              "    // System flags (0x30000)\n"
+              "    optHeaderEntries->optHeaderEntry[currentHeader].id = XEX_OPT_ID_SYS_FLAGS;\n",
+              "    // System flags (0x30000) - omit title flags on System DLLs\n"
+              "    if(isDll)\n"
+              "    { return SUCCESS; }\n"
+              "\n"
+              "    optHeaderEntries->optHeaderEntry[currentHeader].id = XEX_OPT_ID_SYS_FLAGS;\n")
+          PY
+          cmake -S /tmp/synthxex-build/src -B /tmp/synthxex-build/out -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/synthxex-build/out -j"$(nproc)"
+          sudo cp /tmp/synthxex-build/out/synthxex /opt/openxechain/bin/synthxex-patched || \
+            sudo cp /tmp/synthxex-build/out/bin/synthxex /opt/openxechain/bin/synthxex-patched
 
       - name: Run host C++ unit tests
         run: |
@@ -91,6 +147,10 @@ jobs:
               CREDITS.md \
               --clobber
           else
+            EXTRA_RELEASE_FLAGS=()
+            case "$GITHUB_REF_NAME" in
+              *-*) EXTRA_RELEASE_FLAGS+=(--prerelease) ;;
+            esac
             gh release create "$GITHUB_REF_NAME" \
               dist/USB_MULTI_HUB_X360.xex \
               dist/USB_MULTI_HUB_X360.sha256 \
@@ -100,5 +160,6 @@ jobs:
               CREDITS.md \
               --verify-tag \
               --generate-notes \
-              --title "$GITHUB_REF_NAME"
+              --title "$GITHUB_REF_NAME" \
+              "${EXTRA_RELEASE_FLAGS[@]}"
           fi

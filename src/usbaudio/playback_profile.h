@@ -25,6 +25,28 @@ inline bool SupportedFullSpeedPlayback(const Format& f) {
       (f.feedback.interval == 1 && f.feedback.transactions == 1);
 }
 
+inline bool HasSupportedPlaybackConfig(const Byte* configuration,
+                                       size_t available) {
+  if (!configuration || available < 9u || configuration[0] < 9u ||
+      configuration[1] != 2u) {
+    return false;
+  }
+  const size_t total =
+      (size_t)configuration[2] | ((size_t)configuration[3] << 8);
+  if (total < configuration[0] || total > 0x400u || total > available) {
+    return false;
+  }
+  Format formats[32];
+  size_t count = 0;
+  if (Discover(configuration, total, formats, 32, &count) != kOk) {
+    return false;
+  }
+  for (size_t i = 0; i < count; ++i) {
+    if (SupportedFullSpeedPlayback(formats[i])) return true;
+  }
+  return false;
+}
+
 // Prefer playback on the interface that caused the claim. Some composite UAC
 // devices enumerate a capture-only AudioStreaming interface first; in that
 // case, fall back to a descriptor-associated playback interface on the same
