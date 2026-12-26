@@ -24,6 +24,7 @@
 #include "uac_clock.h"
 #include "uac_descriptors.h"
 #include "uac_setup_policy.h"
+#include "hid_volume.h"
 
 #include <stddef.h>
 #include <string.h>
@@ -288,6 +289,38 @@ static volatile LONG g_hid_busy = 0;
 static WORD g_hid_max_packet = 0;
 static DWORD g_hid_rx_count = 0;
 static DWORD g_hid_last_report = 0;
+static DWORD g_hid_last_rx_len = 0;
+static unsigned g_hid_open_index = 0;
+static unsigned g_hid_best_score = 0;
+static hid_volume::ReportMap g_hid_volume_map = {};
+static hid_volume::Policy g_hid_volume_policy = {};
+static BYTE g_hid_dpc_held_mask = 0;
+static volatile LONG g_hid_held_mask = 0;
+static volatile LONG g_hid_press_latch = 0;
+static volatile LONG g_hid_vol_events = 0;
+
+static void UpdateHidInitInfoBits(DWORD clear_mask, DWORD set_bits) {
+  volatile LONG* target = (volatile LONG*)&UsbAudioHidInitInfo;
+  LONG cur = InterlockedCompareExchange(target, 0, 0);
+  for (unsigned attempt = 0; attempt < 16u; ++attempt) {
+    LONG next = (LONG)((((DWORD)cur) & ~clear_mask) | set_bits);
+    LONG actual = InterlockedCompareExchange(target, next, cur);
+    if (actual == cur) return;
+    cur = actual;
+  }
+}
+
+static void OrAtomicMask(volatile LONG* target, LONG bits) {
+  if (!bits) return;
+  LONG cur = InterlockedCompareExchange(target, 0, 0);
+  for (unsigned attempt = 0; attempt < 16u; ++attempt) {
+    LONG next = cur | bits;
+    if (next == cur) return;
+    LONG actual = InterlockedCompareExchange(target, next, cur);
+    if (actual == cur) return;
+    cur = actual;
+  }
+}
 static WORD g_name_language = 0;
 static bool g_names_started = false, g_names_abandoned = false;
 static BYTE g_read_feature_id = 0;
@@ -592,6 +625,15 @@ static void ResetDeviceState() {
   g_hid_max_packet = 0;
   g_hid_rx_count = 0;
   g_hid_last_report = 0;
+  g_hid_last_rx_len = 0;
+  g_hid_open_index = 0;
+  g_hid_best_score = 0;
+  g_hid_volume_map.Reset();
+  g_hid_volume_policy.Reset();
+  g_hid_dpc_held_mask = 0;
+  InterlockedExchange(&g_hid_held_mask, 0);
+  InterlockedExchange(&g_hid_press_latch, 0);
+  InterlockedExchange(&g_hid_vol_events, 0);
   UsbAudioActivationDiagnostic[12] = 0;
   UsbAudioActivationDiagnostic[13] = 0;
   UsbAudioActivationDiagnostic[14] = 0;
@@ -1064,6 +1106,15 @@ static bool SelectProfile(DWORD received) {
       g_hid_count = 0;
     }
     g_hid_index = 0;
+    g_hid_last_rx_len = 0;
+    g_hid_open_index = 0;
+    g_hid_best_score = 0;
+    g_hid_volume_map.Reset();
+    g_hid_volume_policy.Reset();
+    g_hid_dpc_held_mask = 0;
+    InterlockedExchange(&g_hid_held_mask, 0);
+    InterlockedExchange(&g_hid_press_latch, 0);
+    InterlockedExchange(&g_hid_vol_events, 0);
     g_capture_first_flow =
         (USB_AUDIO360_TEST_STAGE == 0) && g_capture_supported && (f.version == 1);
     UsbAudioDiagnostic[39] = (f.interface_number << 24) | (f.alternate << 16) |
@@ -1380,38 +1431,62 @@ static LONG __cdecl HidInterruptComplete(DWORD transfer, LONG status) {
   if (transfer != (DWORD)&g_hid_trb || !UsbTransportComplete((void*)transfer))
     return 0;
   if (status == 0 && !g_stopping && g_hid_active && g_hid_max_packet > 0) {
-    InvalidateDmaRange(g_hid_packet, g_hid_max_packet);
+    InvalidateDmaRange(g_hid_packet, sizeof(g_hid_packet));
     ++g_hid_rx_count;
-    DWORD report = 0;
-    const DWORD copy_len = g_hid_max_packet < 4 ? g_hid_max_packet : 4;
-    for (DWORD i = 0; i < copy_len; ++i)
-      report |= (DWORD)g_hid_packet[i] << (8 * i);
-    g_hid_last_report = report;
+    const DWORD raw_len = g_hid_trb.length;
+    g_hid_last_rx_len = raw_len;
+    const DWORD rx_len = (DWORD)hid_volume::ResolveInterruptLength(
+        raw_len, g_hid_max_packet);
+    if (rx_len > 0u) {
+      DWORD report = 0;
+      const DWORD copy_len = rx_len < 4u ? rx_len : 4u;
+      for (DWORD i = 0; i < copy_len; ++i)
+        report |= (DWORD)g_hid_packet[i] << (8 * i);
+      g_hid_last_report = report;
+      if (g_hid_volume_map.valid) {
+        hid_volume::DecodeResult dec = {};
+        if (hid_volume::DecodeReport(g_hid_volume_map, g_hid_packet, rx_len,
+                                     g_hid_dpc_held_mask, &dec) &&
+            dec.matched) {
+          const BYTE rising =
+              (BYTE)((dec.held_mask & ~g_hid_dpc_held_mask) | dec.pulse_mask);
+          g_hid_dpc_held_mask = dec.held_mask;
+          InterlockedExchange(&g_hid_held_mask, (LONG)dec.held_mask);
+          if (rising) OrAtomicMask(&g_hid_press_latch, (LONG)rising);
+        }
+      }
+    }
     const DWORD rx_byte = g_hid_rx_count > 0xFFu ? 0xFFu : g_hid_rx_count;
-    UsbAudioHidInitInfo =
-        (UsbAudioHidInitInfo & ~0x00FF0000u) | (rx_byte << 16);
+    UpdateHidInitInfoBits(0x00FF0000u, rx_byte << 16);
+    memset(g_hid_packet, 0, sizeof(g_hid_packet));
+    InvalidateDmaRange(g_hid_packet, sizeof(g_hid_packet));
     g_hid_trb.saved_endpoint = g_hid_trb.endpoint;
     g_hid_trb.callback = (DWORD)ua_thunk_hid_urb_complete;
     g_hid_trb.flags = 1;
     g_hid_trb.buffer = g_hid_packet;
     g_hid_trb.length = g_hid_max_packet;
-    InvalidateDmaRange(g_hid_packet, g_hid_max_packet);
     if (UsbTransportAsyncInDomain(g_io_handle, &g_hid_trb) >= 0) return 0;
   }
+  g_hid_dpc_held_mask = 0;
+  InterlockedExchange(&g_hid_held_mask, 0);
+  InterlockedExchange(&g_hid_press_latch, 0);
   InterlockedExchange(&g_hid_busy, 0);
   return 0;
 }
 
 static void PrimeHidInterrupt(void*) {
   if (g_stopping || !g_hid_trb.endpoint || g_hid_max_packet == 0) return;
+  g_hid_dpc_held_mask = 0;
+  InterlockedExchange(&g_hid_held_mask, 0);
+  InterlockedExchange(&g_hid_press_latch, 0);
   InterlockedExchange(&g_hid_active, 1);
   memset(g_hid_packet, 0, sizeof(g_hid_packet));
+  InvalidateDmaRange(g_hid_packet, sizeof(g_hid_packet));
   g_hid_trb.saved_endpoint = g_hid_trb.endpoint;
   g_hid_trb.callback = (DWORD)ua_thunk_hid_urb_complete;
   g_hid_trb.flags = 1;
   g_hid_trb.buffer = g_hid_packet;
   g_hid_trb.length = g_hid_max_packet;
-  InvalidateDmaRange(g_hid_packet, g_hid_max_packet);
   InterlockedExchange(&g_hid_busy, 1);
   if (UsbTransportAsyncInDomain(g_io_handle, &g_hid_trb) < 0) {
     InterlockedExchange(&g_hid_busy, 0);
@@ -1749,24 +1824,29 @@ static void EndpointOpenTick() {
       }
     }
 #if USB_AUDIO360_TEST_STAGE == 0
-    if (!g_has_xinput_interface && g_hid_count > 0 &&
-        g_hid_interfaces[0].interrupt_in_address != 0) {
-      const WORD max_pkt = g_hid_interfaces[0].interrupt_in_max_packet <= 64u
-          ? g_hid_interfaces[0].interrupt_in_max_packet
-          : 64u;
-      const BYTE interval = g_hid_interfaces[0].interrupt_in_interval <= 16u
-          ? g_hid_interfaces[0].interrupt_in_interval
-          : 16u;
-      LONG hid_st = UsbTransportOpenInterrupt(
-          g_io_handle, g_hid_interfaces[0].interrupt_in_address, max_pkt,
-          interval, &g_hid_trb.endpoint);
-      if (hid_st >= 0 && g_hid_trb.endpoint) {
-        g_hid_max_packet = max_pkt;
-        UsbAudioHidInitInfo |= 0x100u;
-        if (UsbTransportRun(PrimeHidInterrupt, 0) < 0)
-          UsbAudioHidInitInfo |= 0x20000000u;
-      } else {
-        UsbAudioHidInitInfo |= 0x40000000u;
+    if (!g_has_xinput_interface && g_hid_count > 0) {
+      const unsigned hid_slot =
+          g_hid_open_index < g_hid_count ? g_hid_open_index : 0u;
+      if (g_hid_interfaces[hid_slot].interrupt_in_address != 0) {
+        const WORD max_pkt =
+            g_hid_interfaces[hid_slot].interrupt_in_max_packet <= 64u
+                ? g_hid_interfaces[hid_slot].interrupt_in_max_packet
+                : 64u;
+        const BYTE interval =
+            g_hid_interfaces[hid_slot].interrupt_in_interval <= 16u
+                ? g_hid_interfaces[hid_slot].interrupt_in_interval
+                : 16u;
+        LONG hid_st = UsbTransportOpenInterrupt(
+            g_io_handle, g_hid_interfaces[hid_slot].interrupt_in_address,
+            max_pkt, interval, &g_hid_trb.endpoint);
+        if (hid_st >= 0 && g_hid_trb.endpoint) {
+          g_hid_max_packet = max_pkt;
+          UpdateHidInitInfoBits(0x6000u, 0x100u | ((hid_slot & 3u) << 13));
+          if (UsbTransportRun(PrimeHidInterrupt, 0) < 0)
+            UpdateHidInitInfoBits(0u, 0x20000000u);
+        } else {
+          UpdateHidInitInfoBits(0u, 0x40000000u);
+        }
       }
     }
 #endif
@@ -2313,11 +2393,38 @@ static void SetupTick() {
     }
     if (g_setup_stage == kHidReportDesc) {
       if (status == 0 && received > 0) {
-        UsbAudioHidInitInfo =
-            (UsbAudioHidInitInfo & ~0xFFu) |
-            ((UsbAudioHidInitInfo & 0xFFu) + 1u);
+        const DWORD next_cnt = (UsbAudioHidInitInfo & 0xFFu) + 1u;
+        UpdateHidInitInfoBits(0xFFu, next_cnt <= 0xFFu ? next_cnt : 0xFFu);
+        const DWORD desc_len = received <= sizeof(g_name_descriptor)
+                                   ? received
+                                   : sizeof(g_name_descriptor);
+        hid_volume::ReportMap candidate = {};
+        if (hid_volume::ParseReportDescriptor(g_name_descriptor, desc_len,
+                                              &candidate) &&
+            g_hid_index < g_hid_count) {
+          const bool has_ep =
+              g_hid_interfaces[g_hid_index].interrupt_in_address != 0 &&
+              g_hid_interfaces[g_hid_index].interrupt_in_max_packet > 0;
+          const unsigned score =
+              hid_volume::ScoreCandidateInterface(has_ep, candidate);
+          if (score > g_hid_best_score) {
+            g_hid_best_score = score;
+            g_hid_open_index = g_hid_index;
+            g_hid_volume_map = candidate;
+            DWORD info_bits = ((g_hid_open_index & 3u) << 13);
+            if (candidate.control_mask & hid_volume::kBtnVolUp)
+              info_bits |= 0x0200u;
+            if (candidate.control_mask & hid_volume::kBtnVolDown)
+              info_bits |= 0x0400u;
+            if (candidate.control_mask & hid_volume::kBtnMute)
+              info_bits |= 0x0800u;
+            if (candidate.uses_array) info_bits |= 0x1000u;
+            if (candidate.has_report_id) info_bits |= 0x8000u;
+            UpdateHidInitInfoBits(0xFE00u, info_bits);
+          }
+        }
       } else {
-        UsbAudioHidInitInfo |= 0x80000000u;
+        UpdateHidInitInfoBits(0u, 0x80000000u);
       }
       ++g_hid_index;
       AdvanceHidInitOrClock();
@@ -2971,8 +3078,36 @@ static void FailVoicePackets() {
   }
 }
 
+static void ProcessHidVolumeTick() {
+  if (g_stopping || !g_streaming || !g_hid_active || !g_last_handle ||
+      g_device_info_removed || !g_hid_volume_map.valid) {
+    InterlockedExchange(&g_hid_held_mask, 0);
+    InterlockedExchange(&g_hid_press_latch, 0);
+    g_hid_volume_policy.Reset();
+    return;
+  }
+  const uint8_t latched =
+      (uint8_t)InterlockedExchange(&g_hid_press_latch, 0);
+  const uint8_t held =
+      (uint8_t)InterlockedCompareExchange(&g_hid_held_mask, 0, 0);
+  const hid_volume::StepOutput step =
+      g_hid_volume_policy.Poll(latched, held, (uint32_t)GetTickCount());
+  if (step.toggle_mute) {
+    AudioSetOutputMuted(!AudioIsOutputMuted());
+  }
+  if (step.volume_delta != 0) {
+    AudioSetVolume(AudioGetVolume() + (LONG)step.volume_delta);
+  }
+  if (step.action_count > 0u) {
+    const LONG total = InterlockedIncrement(&g_hid_vol_events);
+    const DWORD capped = (DWORD)total > 0x1Fu ? 0x1Fu : (DWORD)total;
+    UpdateHidInitInfoBits(0x1F000000u, capped << 24);
+  }
+}
+
 VOID AudioTick(const AudioHostApi* api) {
   CompleteVoicePackets();
+  ProcessHidVolumeTick();
   if (!api || !EnsureDmaStorage()) return;
   if (g_rearm_pending) {
     DWORD now = GetTickCount();
@@ -3069,7 +3204,9 @@ VOID AudioTick(const AudioHostApi* api) {
         g_mic_err_pkts, g_mic_last_status, g_mic_last_len, g_mic_raw_peak_l,
         g_mic_raw_peak_r, g_mic_decim_peak, g_mic_downmixer.mode(),
         ((UsbAudioCapSetupInfo >> 3) & 7u) | ((DWORD)g_capture_relatch_count << 8),
-        g_hid_rx_count, g_hid_last_report);
+        g_hid_rx_count,
+        (DWORD)InterlockedCompareExchange(&g_hid_vol_events, 0, 0),
+        g_hid_last_report);
   }
   LONG available = g_pcm_write - g_pcm_read;
   if (!g_bridge_started) {
@@ -3089,7 +3226,10 @@ VOID AudioDeviceRemoved() {
   AudioStopMicrophoneTest();
   InterlockedExchange(&g_stopping, 1);
   InterlockedExchange(&g_device_info_removed, 1);
+  g_hid_dpc_held_mask = 0;
   InterlockedExchange(&g_hid_active, 0);
+  InterlockedExchange(&g_hid_held_mask, 0);
+  InterlockedExchange(&g_hid_press_latch, 0);
   InterlockedExchange(&g_mic_active, 0);
   InterlockedExchange(&g_mic_healthy, 0);
   FailVoicePackets();
@@ -3101,6 +3241,8 @@ VOID AudioDeviceRemoved() {
   InterlockedExchange(&g_pcm_read, g_pcm_write);
   g_rearm_schedule.Reset(GetTickCount());
   InterlockedExchange(&g_rearm_pending, 1);
+  const DWORD hid_vol_ev =
+      (DWORD)InterlockedCompareExchange(&g_hid_vol_events, 0, 0);
   if (g_mic_cb_count > 0) {
     g_mic_diag_logged = true;
     DiagnosticsMicDiag(g_mic_cb_count, g_mic_ok_pkts, g_mic_zero_pkts,
@@ -3108,9 +3250,10 @@ VOID AudioDeviceRemoved() {
                        g_mic_last_len, g_mic_raw_peak_l, g_mic_raw_peak_r,
                        g_mic_decim_peak, g_mic_downmixer.mode(),
                        (UsbAudioCapSetupInfo >> 3) & 7u, g_hid_rx_count,
-                       g_hid_last_report);
+                       hid_vol_ev, g_hid_last_report);
   }
-  DiagnosticsDisconnected();
+  DiagnosticsDisconnected(UsbAudioHidInitInfo, g_hid_rx_count, hid_vol_ev,
+                          g_hid_last_report, g_hid_last_rx_len);
   InterlockedExchange(&g_notification_event, was_connected
       ? kNotificationDisconnected : kNotificationNone);
 }

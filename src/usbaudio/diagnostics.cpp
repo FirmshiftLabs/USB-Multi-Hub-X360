@@ -329,12 +329,18 @@ static void WriteEvent(TextBuffer& out, const Event& event) {
       out.Append(
           "tick=%lu event=mic_diag cb=%lu ok_pkts=%lu zero_pkts=%lu "
           "miss_pkts=%lu err_pkts=%lu last_st=0x%08lx last_len=%lu "
-          "peak_l=%lu peak_r=%lu decim_peak=%lu downmix=%lu relatch=%lu hid_rx=%lu hid_last=0x%08lx\n",
+          "peak_l=%lu peak_r=%lu decim_peak=%lu downmix=%lu relatch=%lu hid_rx=%lu hid_vol=%lu hid_last=0x%08lx\n",
           event.tick, v[0], v[1], v[2], v[3], v[4], v[5], v[6],
-          v[7], v[8], v[9], v[10], v[11], v[12], v[13]);
+          v[7], v[8], v[9], v[10], v[11], v[12], v[14], v[13]);
       break;
     case kEventDisconnected:
-      out.Append("tick=%lu event=disconnected\n", event.tick);
+      if (v[0] || v[1] || v[2] || v[3] || v[4]) {
+        out.Append(
+            "tick=%lu event=disconnected hid_init=0x%lx hid_rx=%lu hid_vol=%lu hid_len=%lu hid_last=0x%08lx\n",
+            event.tick, v[0], v[1], v[2], v[4], v[3]);
+      } else {
+        out.Append("tick=%lu event=disconnected\n", event.tick);
+      }
       break;
     case kEventBootScan:
       out.Append(
@@ -589,15 +595,21 @@ void DiagnosticsMicDiag(DWORD cb_count, DWORD ok_pkts, DWORD zero_pkts,
                         DWORD miss_pkts, DWORD err_pkts, DWORD last_status,
                         DWORD last_len, DWORD raw_peak_l, DWORD raw_peak_r,
                         DWORD decim_peak, DWORD downmix_mode,
-                        DWORD relatch_flags, DWORD hid_rx, DWORD hid_last) {
-  DWORD values[14] = {
+                        DWORD relatch_flags, DWORD hid_rx,
+                        DWORD hid_vol_events, DWORD hid_last) {
+  DWORD values[15] = {
     cb_count, ok_pkts, zero_pkts, miss_pkts, err_pkts, last_status,
     last_len, raw_peak_l, raw_peak_r, decim_peak, downmix_mode,
-    relatch_flags, hid_rx, hid_last,
+    relatch_flags, hid_rx, hid_last, hid_vol_events,
   };
-  Queue(kEventMicDiag, values, 14, 0, 0);
+  Queue(kEventMicDiag, values, 15, 0, 0);
 }
-void DiagnosticsDisconnected() { Queue(kEventDisconnected, 0, 0, 0, 0); }
+void DiagnosticsDisconnected(DWORD hid_init, DWORD hid_rx,
+                             DWORD hid_vol_events, DWORD hid_last,
+                             DWORD hid_last_len) {
+  DWORD values[5] = { hid_init, hid_rx, hid_vol_events, hid_last, hid_last_len };
+  Queue(kEventDisconnected, values, 5, 0, 0);
+}
 
 void DiagnosticsBootScan(DWORD pass, DWORD tier, DWORD unrec_entries,
                          DWORD detail, DWORD attached) {

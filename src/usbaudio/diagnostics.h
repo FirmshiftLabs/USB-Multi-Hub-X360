@@ -51,8 +51,11 @@ void DiagnosticsMicDiag(DWORD cb_count, DWORD ok_pkts, DWORD zero_pkts,
                         DWORD miss_pkts, DWORD err_pkts, DWORD last_status,
                         DWORD last_len, DWORD raw_peak_l, DWORD raw_peak_r,
                         DWORD decim_peak, DWORD downmix_mode,
-                        DWORD relatch_flags, DWORD hid_rx, DWORD hid_last);
-void DiagnosticsDisconnected();
+                        DWORD relatch_flags, DWORD hid_rx,
+                        DWORD hid_vol_events, DWORD hid_last);
+void DiagnosticsDisconnected(DWORD hid_init, DWORD hid_rx,
+                             DWORD hid_vol_events, DWORD hid_last,
+                             DWORD hid_last_len);
 void DiagnosticsBootScan(DWORD pass, DWORD tier, DWORD unrec_entries,
                          DWORD detail, DWORD attached);
 void DiagnosticsBootStage(const char* tag, DWORD a, DWORD b);

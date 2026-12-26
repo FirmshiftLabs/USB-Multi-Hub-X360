@@ -20,6 +20,7 @@
 #include "playback_profile.h"
 #include "capture_profile.h"
 #include "uac_setup_policy.h"
+#include "hid_volume.h"
 #include "boot_recovery_policy.h"
 #include "cleanup_lifecycle.h"
 #include "transfer_ownership.h"
@@ -917,7 +918,7 @@ int main(void) {
 
   // 22. Boot storage settle gate, NTP jump resilience & HDD-less USB-only routing
   {
-    assert(strcmp(HUB_VERSION_STRING, "0.3.0-rc2") == 0);
+    assert(strcmp(HUB_VERSION_STRING, "0.3.1-rc1") == 0);
     struct HubBootSettleState st;
     HubBootSettleInit(&st, 1000u, 0x82000000u);
     // Blocked before 8000ms attach window
@@ -1436,7 +1437,7 @@ int main(void) {
 
   // 30. v0.3.0 INI options, Kernel 17559 Guard, & XInputCapsPatch validator
   {
-    assert(strcmp(HUB_VERSION_STRING, "0.3.0-rc2") == 0);
+    assert(strcmp(HUB_VERSION_STRING, "0.3.1-rc1") == 0);
 
     struct hub_config cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -1773,6 +1774,495 @@ int main(void) {
                                    9, 4, 0, 0, 2, 0xFF, 0x47, 0xD0, 0};
     assert(!uac::HasSupportedPlaybackConfig(non_audio, sizeof(non_audio)));
     assert(!uac::HasSupportedPlaybackConfig(NULL, 64u));
+  }
+
+  // 37. USB HID Consumer Control volume/mute parser, decoder, scorer, & policy
+  {
+    // a) Exact 180-byte HyperX Cloud II (03F0:0B92) style composite descriptor:
+    //    - Report ID 1: Consumer Control (Vol+ 0xE9, Vol- 0xEA, Mute 0xE2, 5 const pad)
+    //    - Push/Pop around Telephony (0x0B:0x2F) & LED Output (must not collide or leak)
+    //    - Long item (0xFE) skipped safely
+    //    - Report ID 3: 37-byte Vendor Input/Output/Feature (padded to exactly 180 bytes)
+    uint8_t hx_hid_180[180];
+    size_t pos = 0;
+    const uint8_t hx_consumer[] = {
+        0x05, 0x0C,        // Usage Page (Consumer)
+        0x09, 0x01,        // Usage (Consumer Control)
+        0xA1, 0x01,        // Collection (Application)
+        0x85, 0x01,        //   Report ID (1)
+        0x15, 0x00,        //   Logical Minimum (0)
+        0x25, 0x01,        //   Logical Maximum (1)
+        0x75, 0x01,        //   Report Size (1)
+        0x95, 0x03,        //   Report Count (3)
+        0x09, 0xE9,        //   Usage (Volume Increment)
+        0x09, 0xEA,        //   Usage (Volume Decrement)
+        0x09, 0xE2,        //   Usage (Mute)
+        0x81, 0x02,        //   Input (Data, Variable, Absolute)
+        0x95, 0x05,        //   Report Count (5)
+        0x81, 0x01,        //   Input (Constant)
+        0xA4,              //   Push
+        0x05, 0x0B,        //   Usage Page (Telephony)
+        0x09, 0x2F,        //   Usage (Phone Mute)
+        0x85, 0x02,        //   Report ID (2)
+        0x75, 0x01,        //   Report Size (1)
+        0x95, 0x01,        //   Report Count (1)
+        0x81, 0x02,        //   Input (Data, Variable, Absolute)
+        0x95, 0x07,        //   Report Count (7)
+        0x81, 0x01,        //   Input (Constant)
+        0x05, 0x08,        //   Usage Page (LEDs)
+        0x09, 0x09,        //   Usage (Mute LED)
+        0x95, 0x01,        //   Report Count (1)
+        0x91, 0x02,        //   Output (Data, Variable, Absolute)
+        0xB4,              //   Pop
+        0xC0,              // End Collection
+        0xFE, 0x04, 0x01, 0xAA, 0xBB, 0xCC, 0xDD,  // Long item (7 bytes)
+        0x06, 0xA0, 0xFF,  // Usage Page (Vendor 0xFFA0)
+        0x09, 0x01,        // Usage (0x01)
+        0xA1, 0x01,        // Collection (Application)
+        0x85, 0x03,        //   Report ID (3)
+        0x15, 0x00,        //   Logical Minimum (0)
+        0x26, 0xFF, 0x00,  //   Logical Maximum (255)
+        0x75, 0x08,        //   Report Size (8)
+        0x95, 0x24,        //   Report Count (36) -> 1 + 36 = 37 bytes
+        0x09, 0x02,        //   Usage (0x02)
+        0x81, 0x02,        //   Input (Data, Variable, Absolute)
+        0x09, 0x03,        //   Usage (0x03)
+        0x91, 0x02,        //   Output (Data, Variable, Absolute)
+        0x09, 0x04,        //   Usage (0x04)
+        0xB1, 0x02,        //   Feature (Data, Variable, Absolute)
+    };
+    assert(sizeof(hx_consumer) < sizeof(hx_hid_180));
+    memcpy(hx_hid_180, hx_consumer, sizeof(hx_consumer));
+    pos = sizeof(hx_consumer);
+    // Fill remaining bytes with valid vendor usages + Output/Feature items ending in End Collection (0xC0).
+    // Note: trailing 0x00 items are valid short items (Main? No, tag=0 size=0 -> reserved main),
+    // so use NOP-safe Global Usage Page 0xFF01 pairs up to 179, then 0xC0.
+    while (pos + 3u < sizeof(hx_hid_180)) {
+      hx_hid_180[pos++] = 0x06;
+      hx_hid_180[pos++] = 0x01;
+      hx_hid_180[pos++] = 0xFF;
+    }
+    while (pos + 1u < sizeof(hx_hid_180)) {
+      hx_hid_180[pos++] = 0xA4;  // Push (1 byte)
+      if (pos + 1u < sizeof(hx_hid_180)) hx_hid_180[pos++] = 0xB4;  // Pop
+    }
+    if (pos < sizeof(hx_hid_180)) hx_hid_180[pos++] = 0xC0;
+    assert(pos == 180u);
+
+    hid_volume::ReportMap hx_map = {};
+    assert(hid_volume::ParseReportDescriptor(hx_hid_180, sizeof(hx_hid_180), &hx_map));
+    assert(hx_map.valid == 1u);
+    assert(hx_map.has_report_id == 1u);
+    assert(hx_map.uses_array == 0u);
+    assert(hx_map.control_mask == (hid_volume::kBtnVolUp | hid_volume::kBtnVolDown | hid_volume::kBtnMute));
+    assert(hx_map.vol_up.kind == hid_volume::kBindingVariable && hx_map.vol_up.report_id == 1u && hx_map.vol_up.bit_offset == 0u);
+    assert(hx_map.vol_down.kind == hid_volume::kBindingVariable && hx_map.vol_down.report_id == 1u && hx_map.vol_down.bit_offset == 1u);
+    assert(hx_map.mute.kind == hid_volume::kBindingVariable && hx_map.mute.report_id == 1u && hx_map.mute.bit_offset == 2u);
+
+    // Exact HyperX PCAP packets: 01 01 (Vol+), 01 02 (Vol-), 01 04 (Mute), 01 00 (release)
+    hid_volume::DecodeResult dec = {};
+    const uint8_t pkt_vu[2] = {0x01, 0x01};
+    const uint8_t pkt_vd[2] = {0x01, 0x02};
+    const uint8_t pkt_mu[2] = {0x01, 0x04};
+    const uint8_t pkt_rel[2] = {0x01, 0x00};
+    assert(hid_volume::DecodeReport(hx_map, pkt_vu, sizeof(pkt_vu), 0u, &dec));
+    assert(dec.matched && dec.held_mask == hid_volume::kBtnVolUp && dec.pulse_mask == 0u);
+    assert(hid_volume::DecodeReport(hx_map, pkt_rel, sizeof(pkt_rel), dec.held_mask, &dec));
+    assert(dec.matched && dec.held_mask == 0u);
+    assert(hid_volume::DecodeReport(hx_map, pkt_vd, sizeof(pkt_vd), 0u, &dec));
+    assert(dec.matched && dec.held_mask == hid_volume::kBtnVolDown);
+    assert(hid_volume::DecodeReport(hx_map, pkt_mu, sizeof(pkt_mu), 0u, &dec));
+    assert(dec.matched && dec.held_mask == hid_volume::kBtnMute);
+    assert(hid_volume::DecodeReport(hx_map, pkt_rel, sizeof(pkt_rel), dec.held_mask, &dec));
+    assert(dec.matched && dec.held_mask == 0u);
+
+    // b) No-Report-ID headset with non-zero bit offset Variable controls
+    const uint8_t no_id_desc[] = {
+        0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01,
+        0x15, 0x00, 0x25, 0x01,
+        0x75, 0x01, 0x95, 0x03,
+        0x81, 0x01,              // 3 constant pad bits at offsets 0..2
+        0x09, 0xE2,              // Mute at bit 3
+        0x09, 0xEA,              // Vol- at bit 4
+        0x09, 0xE9,              // Vol+ at bit 5
+        0x81, 0x02,              // Input (Data, Variable)
+        0x95, 0x02, 0x81, 0x01,  // 2 pad bits
+        0xC0,
+    };
+    hid_volume::ReportMap no_id_map = {};
+    assert(hid_volume::ParseReportDescriptor(no_id_desc, sizeof(no_id_desc), &no_id_map));
+    assert(no_id_map.has_report_id == 0u);
+    assert(no_id_map.mute.bit_offset == 3u && no_id_map.vol_down.bit_offset == 4u && no_id_map.vol_up.bit_offset == 5u);
+    const uint8_t no_id_pkt[1] = {0x28};  // bit 5 (Vol+) | bit 3 (Mute)
+    assert(hid_volume::DecodeReport(no_id_map, no_id_pkt, sizeof(no_id_pkt), 0u, &dec));
+    assert(dec.held_mask == (hid_volume::kBtnVolUp | hid_volume::kBtnMute));
+
+    // c) Input (Data, Array): 16-bit Range-based with Report ID 2 + 8-bit List-based without Report ID
+    const uint8_t arr16_desc[] = {
+        0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01,
+        0x85, 0x02,              // Report ID 2
+        0x15, 0x00,              // Logical Minimum (0)
+        0x26, 0x9C, 0x02,        // Logical Maximum (0x029C)
+        0x19, 0x00,              // Usage Minimum (0)
+        0x2A, 0x9C, 0x02,        // Usage Maximum (0x029C)
+        0x75, 0x10,              // Report Size (16)
+        0x95, 0x01,              // Report Count (1)
+        0x81, 0x00,              // Input (Data, Array)
+        0xC0,
+    };
+    hid_volume::ReportMap arr16_map = {};
+    assert(hid_volume::ParseReportDescriptor(arr16_desc, sizeof(arr16_desc), &arr16_map));
+    assert(arr16_map.has_report_id == 1u && arr16_map.uses_array == 1u);
+    const uint8_t arr16_vu[3] = {0x02, 0xE9, 0x00};
+    const uint8_t arr16_vd[3] = {0x02, 0xEA, 0x00};
+    const uint8_t arr16_mu[3] = {0x02, 0xE2, 0x00};
+    const uint8_t arr16_rel[3] = {0x02, 0x00, 0x00};
+    assert(hid_volume::DecodeReport(arr16_map, arr16_vu, sizeof(arr16_vu), 0u, &dec) && dec.held_mask == hid_volume::kBtnVolUp);
+    assert(hid_volume::DecodeReport(arr16_map, arr16_vd, sizeof(arr16_vd), dec.held_mask, &dec) && dec.held_mask == hid_volume::kBtnVolDown);
+    assert(hid_volume::DecodeReport(arr16_map, arr16_mu, sizeof(arr16_mu), dec.held_mask, &dec) && dec.held_mask == hid_volume::kBtnMute);
+    assert(hid_volume::DecodeReport(arr16_map, arr16_rel, sizeof(arr16_rel), dec.held_mask, &dec) && dec.held_mask == 0u);
+
+    const uint8_t arr8_desc[] = {
+        0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01,
+        0x15, 0x01,              // Logical Minimum (1)
+        0x25, 0x03,              // Logical Maximum (3)
+        0x09, 0xE9,              // idx 0 -> value 1 (Vol+)
+        0x09, 0xEA,              // idx 1 -> value 2 (Vol-)
+        0x09, 0xE2,              // idx 2 -> value 3 (Mute)
+        0x75, 0x08,              // Report Size (8)
+        0x95, 0x02,              // Report Count (2) -> 2-key rollover
+        0x81, 0x00,              // Input (Data, Array)
+        0xC0,
+    };
+    hid_volume::ReportMap arr8_map = {};
+    assert(hid_volume::ParseReportDescriptor(arr8_desc, sizeof(arr8_desc), &arr8_map));
+    assert(arr8_map.has_report_id == 0u && arr8_map.uses_array == 1u);
+    const uint8_t arr8_two[2] = {0x01, 0x03};  // Vol+ and Mute simultaneously
+    assert(hid_volume::DecodeReport(arr8_map, arr8_two, sizeof(arr8_two), 0u, &dec));
+    assert(dec.held_mask == (hid_volume::kBtnVolUp | hid_volume::kBtnMute));
+
+    // d) Relative rotary volume wheel (0x81, 0x06): emits pulse_mask, held_mask stays 0
+    const uint8_t rel_desc[] = {
+        0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01,
+        0x15, 0x00, 0x25, 0x01,
+        0x75, 0x01, 0x95, 0x02,
+        0x09, 0xE9, 0x09, 0xEA,
+        0x81, 0x06,              // Input (Data, Variable, Relative)
+        0x95, 0x06, 0x81, 0x01,
+        0xC0,
+    };
+    hid_volume::ReportMap rel_map = {};
+    assert(hid_volume::ParseReportDescriptor(rel_desc, sizeof(rel_desc), &rel_map));
+    const uint8_t rel_pkt[1] = {0x01};
+    assert(hid_volume::DecodeReport(rel_map, rel_pkt, sizeof(rel_pkt), 0u, &dec));
+    assert(dec.matched && dec.held_mask == 0u && dec.pulse_mask == hid_volume::kBtnVolUp);
+    assert(hid_volume::DecodeReport(rel_map, rel_pkt, sizeof(rel_pkt), 0u, &dec));
+    assert(dec.matched && dec.held_mask == 0u && dec.pulse_mask == hid_volume::kBtnVolUp);
+
+    // e) Multi-HID-interface composite headset selection (2 HID interfaces)
+    const uint8_t dual_hid_cfg[] = {
+        9, 2, 59, 0, 2, 1, 0, 0x80, 50,
+        // HID IF 0: vendor interface
+        9, 4, 0, 0, 1, 0x03, 0x00, 0x00, 0,
+        9, 0x21, 0x11, 0x01, 0, 1, 0x22, 24, 0,
+        7, 5, 0x81, 0x03, 64, 0, 1,
+        // HID IF 1: Consumer Control interface
+        9, 4, 1, 0, 1, 0x03, 0x00, 0x00, 0,
+        9, 0x21, 0x11, 0x01, 0, 1, 0x22, 28, 0,
+        7, 5, 0x82, 0x03, 37, 0, 1,
+    };
+    uac::HidInterfaceInfo dual_hids[uac::kMaxSiblingHidInterfaces];
+    bool dual_xinput = true;
+    unsigned dual_cnt = uac::FindSiblingHidInterfaces(
+        dual_hid_cfg, sizeof(dual_hid_cfg), dual_hids,
+        uac::kMaxSiblingHidInterfaces, &dual_xinput);
+    assert(!dual_xinput && dual_cnt == 2u);
+    const uint8_t vendor_only_desc[] = {
+        0x06, 0x00, 0xFF, 0x09, 0x01, 0xA1, 0x01,
+        0x15, 0x00, 0x26, 0xFF, 0x00, 0x75, 0x08, 0x95, 0x08,
+        0x09, 0x02, 0x81, 0x02, 0xC0,
+    };
+    hid_volume::ReportMap map_if0 = {}, map_if1 = {};
+    assert(!hid_volume::ParseReportDescriptor(vendor_only_desc, sizeof(vendor_only_desc), &map_if0));
+    assert(hid_volume::ParseReportDescriptor(no_id_desc, sizeof(no_id_desc), &map_if1));
+    unsigned s0 = hid_volume::ScoreCandidateInterface(dual_hids[0].interrupt_in_address != 0, map_if0);
+    unsigned s1 = hid_volume::ScoreCandidateInterface(dual_hids[1].interrupt_in_address != 0, map_if1);
+    unsigned best_idx = 0u, best_score = 0u;
+    if (s0 > best_score) { best_score = s0; best_idx = 0u; }
+    if (s1 > best_score) { best_score = s1; best_idx = 1u; }
+    assert(best_idx == 1u && best_score > 0u);
+    // Fallback keeps index 0 if neither has Consumer Control
+    assert(hid_volume::ScoreCandidateInterface(true, map_if0) == 0u);
+    // Interface with Consumer Control but NO Interrupt IN endpoint is skipped
+    assert(hid_volume::ScoreCandidateInterface(false, map_if1) == 0u);
+
+    // f) Stale DMA & garbage (0xFF / 0xCC) torture tests on mps=37 buffer
+    uint8_t dma_buf[37];
+    memset(dma_buf, 0xFF, sizeof(dma_buf));
+    // Vendor packet (Report ID 3) must not disturb currently held Vol+
+    dma_buf[0] = 0x03;
+    assert(!hid_volume::DecodeReport(hx_map, dma_buf, sizeof(dma_buf), hid_volume::kBtnVolUp, &dec));
+    assert(!dec.matched && dec.held_mask == hid_volume::kBtnVolUp);
+    // ZLP / Report ID 0 rejected
+    memset(dma_buf, 0xCC, sizeof(dma_buf));
+    dma_buf[0] = 0x00;
+    assert(!hid_volume::DecodeReport(hx_map, dma_buf, sizeof(dma_buf), hid_volume::kBtnVolUp, &dec));
+    // Truncated 1-byte packet rejected
+    dma_buf[0] = 0x01;
+    assert(!hid_volume::DecodeReport(hx_map, dma_buf, 1u, hid_volume::kBtnVolUp, &dec));
+    // Dirty tail [2..36] = 0xFF and 0xCC with BOTH len=2 and len=37
+    memset(dma_buf, 0xFF, sizeof(dma_buf));
+    dma_buf[0] = 0x01; dma_buf[1] = 0x01;
+    assert(hid_volume::DecodeReport(hx_map, dma_buf, 2u, 0u, &dec) && dec.held_mask == hid_volume::kBtnVolUp);
+    assert(hid_volume::DecodeReport(hx_map, dma_buf, 37u, 0u, &dec) && dec.held_mask == hid_volume::kBtnVolUp);
+    memset(dma_buf, 0xCC, sizeof(dma_buf));
+    dma_buf[0] = 0x01; dma_buf[1] = 0x02;
+    assert(hid_volume::DecodeReport(hx_map, dma_buf, 2u, 0u, &dec) && dec.held_mask == hid_volume::kBtnVolDown);
+    assert(hid_volume::DecodeReport(hx_map, dma_buf, 37u, 0u, &dec) && dec.held_mask == hid_volume::kBtnVolDown);
+    dma_buf[0] = 0x01; dma_buf[1] = 0x00;
+    assert(hid_volume::DecodeReport(hx_map, dma_buf, 2u, hid_volume::kBtnVolDown, &dec) && dec.held_mask == 0u);
+    assert(hid_volume::DecodeReport(hx_map, dma_buf, 37u, hid_volume::kBtnVolDown, &dec) && dec.held_mask == 0u);
+    // Pre-zeroed tail [2..36] = 0x00 with len=37
+    memset(dma_buf, 0x00, sizeof(dma_buf));
+    dma_buf[0] = 0x01; dma_buf[1] = 0x01;
+    assert(hid_volume::DecodeReport(hx_map, dma_buf, 37u, 0u, &dec) && dec.held_mask == hid_volume::kBtnVolUp);
+
+    // g) Truncated 256B & malformed / 0xFF / 0xCC descriptors
+    hid_volume::ReportMap bad_map = {};
+    uint8_t garbage_ff[256], garbage_cc[256];
+    memset(garbage_ff, 0xFF, sizeof(garbage_ff));
+    memset(garbage_cc, 0xCC, sizeof(garbage_cc));
+    assert(!hid_volume::ParseReportDescriptor(NULL, 10u, &bad_map));
+    assert(!hid_volume::ParseReportDescriptor(garbage_ff, 0u, &bad_map));
+    assert(!hid_volume::ParseReportDescriptor(garbage_ff, sizeof(garbage_ff), &bad_map));
+    assert(!hid_volume::ParseReportDescriptor(garbage_cc, sizeof(garbage_cc), &bad_map));
+    // Pop underflow
+    const uint8_t bad_pop[] = {0xB4};
+    assert(!hid_volume::ParseReportDescriptor(bad_pop, sizeof(bad_pop), &bad_map));
+    // Push overflow (> 8)
+    const uint8_t bad_push[9] = {0xA4, 0xA4, 0xA4, 0xA4, 0xA4, 0xA4, 0xA4, 0xA4, 0xA4};
+    assert(!hid_volume::ParseReportDescriptor(bad_push, sizeof(bad_push), &bad_map));
+    // Report ID 0
+    const uint8_t bad_rid0[] = {0x85, 0x00, 0x05, 0x0C, 0x09, 0xE9, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02};
+    assert(!hid_volume::ParseReportDescriptor(bad_rid0, sizeof(bad_rid0), &bad_map));
+    // Truncated Long Item
+    const uint8_t bad_long[] = {0xFE, 0x10, 0x01, 0xAA, 0xBB};
+    assert(!hid_volume::ParseReportDescriptor(bad_long, sizeof(bad_long), &bad_map));
+    // Huge Report Size * Report Count overflow
+    const uint8_t bad_overflow[] = {0x05, 0x0C, 0x09, 0xE9, 0x75, 0x20, 0x97, 0xFF, 0xFF, 0xFF, 0x7F, 0x81, 0x02};
+    assert(!hid_volume::ParseReportDescriptor(bad_overflow, sizeof(bad_overflow), &bad_map));
+    // Truncated mid-item before Consumer Input
+    assert(!hid_volume::ParseReportDescriptor(hx_consumer, 12u, &bad_map));
+    // 300B composite descriptor truncated at 256B after valid Consumer Control Report ID 1
+    uint8_t desc_300[300];
+    memcpy(desc_300, hx_consumer, sizeof(hx_consumer));
+    for (size_t k = sizeof(hx_consumer); k < sizeof(desc_300); k += 2u) {
+      desc_300[k] = 0x09u;      // Usage (1-byte data)
+      if (k + 1u < sizeof(desc_300)) desc_300[k + 1u] = 0x02u;
+    }
+    hid_volume::ReportMap trunc256_map = {};
+    assert(hid_volume::ParseReportDescriptor(desc_300, 256u, &trunc256_map));
+    assert(trunc256_map.control_mask == (hid_volume::kBtnVolUp | hid_volume::kBtnVolDown | hid_volume::kBtnMute));
+
+    // h) Hold-repeat, debounce, wraparound, wedged-hold timeout, & hot-unplug Reset()
+    hid_volume::Policy pol = {};
+    pol.Reset();
+    hid_volume::StepOutput st = {};
+    // Quick tap: latched Vol+, already released (held == 0)
+    st = pol.Poll(hid_volume::kBtnVolUp, 0u, 1000u);
+    assert(st.volume_delta == 5 && st.toggle_mute == 0u && st.action_count == 1u);
+    // Bounce < 50ms suppressed
+    st = pol.Poll(hid_volume::kBtnVolUp, 0u, 1030u);
+    assert(st.volume_delta == 0 && st.action_count == 0u);
+    // Bounce transition into steady hold suppresses duplicate step, then repeats at +500ms
+    st = pol.Poll(hid_volume::kBtnVolUp, hid_volume::kBtnVolUp, 1040u);
+    assert(st.volume_delta == 0 && st.action_count == 0u);
+    st = pol.Poll(0u, hid_volume::kBtnVolUp, 1539u);
+    assert(st.volume_delta == 0);
+    st = pol.Poll(0u, hid_volume::kBtnVolUp, 1540u);
+    assert(st.volume_delta == 5);
+    st = pol.Poll(0u, hid_volume::kBtnVolUp, 1739u);
+    assert(st.volume_delta == 0);
+    st = pol.Poll(0u, hid_volume::kBtnVolUp, 1740u);
+    assert(st.volume_delta == 5);
+    // Hot-unplug mid-hold: Reset() stops repeat immediately
+    pol.Reset();
+    st = pol.Poll(0u, hid_volume::kBtnVolUp, 2000u);
+    assert(st.volume_delta == 0 && st.action_count == 0u);
+    // Simultaneous Vol+ | Vol- cancels hold and emits nothing
+    st = pol.Poll(hid_volume::kBtnVolUp, hid_volume::kBtnVolUp, 3000u);
+    assert(st.volume_delta == 5);
+    st = pol.Poll(hid_volume::kBtnVolDown, hid_volume::kBtnVolUp | hid_volume::kBtnVolDown, 3100u);
+    assert(st.volume_delta == 0);
+    st = pol.Poll(0u, hid_volume::kBtnVolUp, 3800u);
+    assert(st.volume_delta == 0);
+    // Mute: edge-only, 150ms debounce, never repeats on 2s hold
+    st = pol.Poll(hid_volume::kBtnMute, hid_volume::kBtnMute, 4000u);
+    assert(st.toggle_mute == 1u && st.volume_delta == 0);
+    st = pol.Poll(hid_volume::kBtnMute, hid_volume::kBtnMute, 4100u);
+    assert(st.toggle_mute == 0u);
+    st = pol.Poll(0u, hid_volume::kBtnMute, 6000u);
+    assert(st.toggle_mute == 0u);
+    st = pol.Poll(hid_volume::kBtnMute, 0u, 6050u);
+    assert(st.toggle_mute == 1u);
+    // Wedged-hold safety timeout at 5000ms
+    pol.Reset();
+    st = pol.Poll(hid_volume::kBtnVolDown, hid_volume::kBtnVolDown, 10000u);
+    assert(st.volume_delta == -5);
+    st = pol.Poll(0u, hid_volume::kBtnVolDown, 10500u);
+    assert(st.volume_delta == -5);
+    st = pol.Poll(0u, hid_volume::kBtnVolDown, 15000u);
+    assert(st.volume_delta == 0);
+    st = pol.Poll(0u, hid_volume::kBtnVolDown, 16000u);
+    assert(st.volume_delta == 0);
+    // Tick wraparound across 0xFFFFFFFF -> 0x00000200
+    pol.Reset();
+    st = pol.Poll(hid_volume::kBtnVolUp, hid_volume::kBtnVolUp, 0xFFFFFF00u);
+    assert(st.volume_delta == 5);
+    st = pol.Poll(0u, hid_volume::kBtnVolUp, 0xFFFFFF00u + 499u);
+    assert(st.volume_delta == 0);
+    st = pol.Poll(0u, hid_volume::kBtnVolUp, 0xFFFFFF00u + 500u);
+    assert(st.volume_delta == 5);
+    st = pol.Poll(0u, hid_volume::kBtnVolUp, 0xFFFFFF00u + 700u);
+    assert(st.volume_delta == 5);
+
+    // i) Audit Round-2 regression tests (B1, M1, M2, m1, m2)
+    // B1: ResolveInterruptLength fallback on 0 / out-of-bounds length
+    assert(hid_volume::ResolveInterruptLength(2u, 37u) == 2u);
+    assert(hid_volume::ResolveInterruptLength(35u, 37u) == 35u);
+    assert(hid_volume::ResolveInterruptLength(37u, 37u) == 37u);
+    assert(hid_volume::ResolveInterruptLength(0u, 37u) == 37u);
+    assert(hid_volume::ResolveInterruptLength(999u, 37u) == 37u);
+    assert(hid_volume::ResolveInterruptLength(0u, 0u) == 0u);
+    {
+      uint8_t zeroed_buf[37];
+      memset(zeroed_buf, 0, sizeof(zeroed_buf));
+      zeroed_buf[0] = 0x01u;
+      zeroed_buf[1] = 0x01u;
+      size_t eff_len = hid_volume::ResolveInterruptLength(0u, sizeof(zeroed_buf));
+      assert(hid_volume::DecodeReport(hx_map, zeroed_buf, eff_len, 0u, &dec));
+      assert(dec.matched && dec.held_mask == hid_volume::kBtnVolUp);
+      memset(zeroed_buf, 0, sizeof(zeroed_buf));
+      assert(!hid_volume::DecodeReport(hx_map, zeroed_buf, eff_len,
+                                       hid_volume::kBtnVolUp, &dec));
+      assert(!dec.matched);
+    }
+
+    // M1: Signed Relative -1 (0xFF) on 0xE9 must NOT emit kBtnVolUp
+    {
+      const uint8_t srel_desc[] = {
+          0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01,
+          0x15, 0xFF,        // Logical Minimum (-1)
+          0x25, 0x01,        // Logical Maximum (+1)
+          0x75, 0x08,        // Report Size (8)
+          0x95, 0x02,        // Report Count (2)
+          0x09, 0xE9,        // Vol+
+          0x09, 0xEA,        // Vol-
+          0x81, 0x06,        // Input (Data, Variable, Relative)
+          0xC0,
+      };
+      hid_volume::ReportMap srel_map = {};
+      assert(hid_volume::ParseReportDescriptor(srel_desc, sizeof(srel_desc), &srel_map));
+      const uint8_t p_neg_vu[2] = {0xFF, 0x00};
+      const uint8_t p_pos_vu[2] = {0x01, 0x00};
+      const uint8_t p_pos_vd[2] = {0x00, 0x01};
+      const uint8_t p_neg_vd[2] = {0x00, 0xFF};
+      assert(hid_volume::DecodeReport(srel_map, p_neg_vu, 2u, 0u, &dec));
+      assert(dec.matched && dec.pulse_mask == 0u && dec.held_mask == 0u);
+      assert(hid_volume::DecodeReport(srel_map, p_pos_vu, 2u, 0u, &dec));
+      assert(dec.matched && dec.pulse_mask == hid_volume::kBtnVolUp);
+      assert(hid_volume::DecodeReport(srel_map, p_pos_vd, 2u, 0u, &dec));
+      assert(dec.matched && dec.pulse_mask == hid_volume::kBtnVolDown);
+      assert(hid_volume::DecodeReport(srel_map, p_neg_vd, 2u, 0u, &dec));
+      assert(dec.matched && dec.pulse_mask == 0u);
+    }
+
+    // M2a: 1-byte Logical Maximum 0x25 0xFF (255) on 8-bit unsigned Array
+    {
+      const uint8_t arr_lmax_ff[] = {
+          0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01,
+          0x15, 0x00, 0x25, 0xFF,
+          0x19, 0x00, 0x29, 0xFF,
+          0x75, 0x08, 0x95, 0x01,
+          0x81, 0x00,
+          0xC0,
+      };
+      hid_volume::ReportMap lmax_map = {};
+      assert(hid_volume::ParseReportDescriptor(arr_lmax_ff, sizeof(arr_lmax_ff), &lmax_map));
+      assert(lmax_map.uses_array == 1u);
+      assert(lmax_map.control_mask == (hid_volume::kBtnVolUp | hid_volume::kBtnVolDown | hid_volume::kBtnMute));
+      const uint8_t p_e9[1] = {0xE9};
+      const uint8_t p_ea[1] = {0xEA};
+      const uint8_t p_e2[1] = {0xE2};
+      const uint8_t p_00[1] = {0x00};
+      assert(hid_volume::DecodeReport(lmax_map, p_e9, 1u, 0u, &dec) && dec.held_mask == hid_volume::kBtnVolUp);
+      assert(hid_volume::DecodeReport(lmax_map, p_ea, 1u, 0u, &dec) && dec.held_mask == hid_volume::kBtnVolDown);
+      assert(hid_volume::DecodeReport(lmax_map, p_e2, 1u, 0u, &dec) && dec.held_mask == hid_volume::kBtnMute);
+      assert(hid_volume::DecodeReport(lmax_map, p_00, 1u, hid_volume::kBtnVolUp, &dec) && dec.held_mask == 0u);
+    }
+
+    // M2b: Array must reject target_value == 0 so zero packet never triggers phantom Vol+
+    {
+      const uint8_t arr_zero[] = {
+          0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01,
+          0x15, 0x00, 0x25, 0x02,
+          0x09, 0xE9, 0x09, 0xEA, 0x09, 0xE2,
+          0x75, 0x08, 0x95, 0x01,
+          0x81, 0x00,
+          0xC0,
+      };
+      hid_volume::ReportMap zero_map = {};
+      assert(hid_volume::ParseReportDescriptor(arr_zero, sizeof(arr_zero), &zero_map));
+      assert(zero_map.vol_up.kind == hid_volume::kBindingNone);
+      assert(zero_map.vol_down.kind == hid_volume::kBindingArray && zero_map.vol_down.target_value == 1);
+      assert(zero_map.mute.kind == hid_volume::kBindingArray && zero_map.mute.target_value == 2);
+      const uint8_t p_zero[1] = {0x00};
+      assert(hid_volume::DecodeReport(zero_map, p_zero, 1u, 0u, &dec) && dec.held_mask == 0u);
+    }
+
+    // m1: Report Size = 64 prefix advances bit cursor in same Report ID
+    {
+      const uint8_t rs64_desc[] = {
+          0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01,
+          0x85, 0x01,
+          0x75, 0x40, 0x95, 0x01, 0x81, 0x01,
+          0x15, 0x00, 0x25, 0x01,
+          0x75, 0x01, 0x95, 0x02,
+          0x09, 0xE9, 0x09, 0xEA,
+          0x81, 0x02,
+          0xC0,
+      };
+      hid_volume::ReportMap rs64_map = {};
+      assert(hid_volume::ParseReportDescriptor(rs64_desc, sizeof(rs64_desc), &rs64_map));
+      assert(rs64_map.vol_up.bit_offset == 64u && rs64_map.vol_down.bit_offset == 65u);
+      const uint8_t p_rs64[10] = {0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0x01};
+      assert(hid_volume::DecodeReport(rs64_map, p_rs64, sizeof(p_rs64), 0u, &dec));
+      assert(dec.matched && dec.held_mask == hid_volume::kBtnVolUp);
+    }
+
+    // m2: > 24 individual usages before 0xE9/0xEA
+    {
+      uint8_t d28[128];
+      size_t dp = 0u;
+      const uint8_t dhdr[] = {0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01,
+                              0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 27u};
+      memcpy(d28 + dp, dhdr, sizeof(dhdr));
+      dp += sizeof(dhdr);
+      for (uint8_t k = 0u; k < 25u; ++k) {
+        d28[dp++] = 0x09u;
+        d28[dp++] = (uint8_t)(0x30u + k);
+      }
+      d28[dp++] = 0x09u; d28[dp++] = 0xE9u;  // bit 25
+      d28[dp++] = 0x09u; d28[dp++] = 0xEAu;  // bit 26
+      d28[dp++] = 0x81u; d28[dp++] = 0x02u;
+      d28[dp++] = 0xC0u;
+      hid_volume::ReportMap m28 = {};
+      assert(hid_volume::ParseReportDescriptor(d28, dp, &m28));
+      assert(m28.vol_up.bit_offset == 25u && m28.vol_down.bit_offset == 26u);
+      const uint8_t p_m28[4] = {0x00, 0x00, 0x00, 0x02};
+      assert(hid_volume::DecodeReport(m28, p_m28, sizeof(p_m28), 0u, &dec));
+      assert(dec.matched && dec.held_mask == hid_volume::kBtnVolUp);
+    }
   }
   printf("ALL_HOST_TESTS_PASSED\n");
   return 0;
