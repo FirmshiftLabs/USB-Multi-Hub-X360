@@ -918,7 +918,7 @@ int main(void) {
 
   // 22. Boot storage settle gate, NTP jump resilience & HDD-less USB-only routing
   {
-    assert(strcmp(HUB_VERSION_STRING, "0.3.1-rc1") == 0);
+    assert(strcmp(HUB_VERSION_STRING, "0.3.1-rc2") == 0);
     struct HubBootSettleState st;
     HubBootSettleInit(&st, 1000u, 0x82000000u);
     // Blocked before 8000ms attach window
@@ -1437,7 +1437,7 @@ int main(void) {
 
   // 30. v0.3.0 INI options, Kernel 17559 Guard, & XInputCapsPatch validator
   {
-    assert(strcmp(HUB_VERSION_STRING, "0.3.1-rc1") == 0);
+    assert(strcmp(HUB_VERSION_STRING, "0.3.1-rc2") == 0);
 
     struct hub_config cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -1509,7 +1509,7 @@ int main(void) {
     const uint16_t vids[8] = {0x045Eu, 0x045Eu, 0x045Eu, 0x045Eu,
                               0x045Eu, 0x045Eu, 0x24C6u, 0x20D6u};
     size_t prof_count = 0;
-    assert(GipWiredGetProfiles(&prof_count) != NULL && prof_count == 8u);
+    assert(GipWiredGetProfiles(&prof_count) != NULL && prof_count == 28u);
     for (int i = 0; i < 8; ++i) {
       make_dev(vids[i], pids[i], dev);
       const struct gip_wired_profile* p = GipWiredMatchDescriptor(gip_if0, dev);
@@ -1548,7 +1548,8 @@ int main(void) {
     assert(GipWiredPopNextTx(&s1.out_q, 10u, tx) == 5u);
 
     // Concurrent chunk_start on s0 (total=20, payload=12 -> rem=8) & s1 (total=10, payload=4 -> rem=6)
-    uint8_t id0_a[17] = {GIP_CMD_IDENTIFY, 0xF0u /* CHUNK_START|CHUNK|INTERNAL|ACK */,
+    // Wire GIP bits: CHUNK=0x80 | CHUNK_START=0x40 | INTERNAL=0x20 | ACK=0x10
+    uint8_t id0_a[17] = {GIP_CMD_IDENTIFY, 0xF0u,
                          0x07u, 12u, 20u};
     uint8_t id1_a[9]  = {GIP_CMD_IDENTIFY, 0xF0u, 0x03u, 4u, 10u};
     assert(GipWiredSessionProcessRx(&s0, id0_a, sizeof(id0_a)) == 1);
@@ -1563,9 +1564,9 @@ int main(void) {
     assert(tx[0] == GIP_CMD_ACKNOWLEDGE && tx[2] == 0x03u);
     assert(tx[7] == 4u && tx[8] == 0u && tx[11] == 6u && tx[12] == 0u);
 
-    // Finish s1 first with empty terminator chunk (CHUNK|INTERNAL|ACK, len=0, offset=10)
+    // Finish s1 first with empty terminator chunk (CHUNK|INTERNAL|ACK=0xB0, len=0, offset=10)
     // while s0 stays untouched (no global chunk_total bleedover)
-    uint8_t id1_end[5] = {GIP_CMD_IDENTIFY, 0x70u, 0x04u, 0u, 10u};
+    uint8_t id1_end[5] = {GIP_CMD_IDENTIFY, 0xB0u, 0x04u, 0u, 10u};
     assert(GipWiredSessionProcessRx(&s1, id1_end, sizeof(id1_end)) == 1);
     assert(s1.handshake_ready == 1u && s0.handshake_ready == 0u);
 
@@ -1573,7 +1574,7 @@ int main(void) {
     uint8_t id0_b_and_input[32];
     memset(id0_b_and_input, 0, sizeof(id0_b_and_input));
     id0_b_and_input[0] = GIP_CMD_IDENTIFY;
-    id0_b_and_input[1] = 0x70u;
+    id0_b_and_input[1] = 0xB0u;
     id0_b_and_input[2] = 0x08u;
     id0_b_and_input[3] = 8u;
     id0_b_and_input[4] = 12u;
@@ -2263,6 +2264,200 @@ int main(void) {
       assert(hid_volume::DecodeReport(m28, p_m28, sizeof(p_m28), 0u, &dec));
       assert(dec.matched && dec.held_mask == hid_volume::kBtnVolUp);
     }
+  }
+
+  // 38. GameSir G7 Pro 250Hz wired GIP, dongle PID2 negative guard, & 64B OHCI Interrupt IN
+  {
+    const uint8_t gip_if0[9] = {9, 4, 0, 0, 2, 0xFF, 0x47, 0xD0, 0};
+    const uint8_t gip_if1_audio[9] = {9, 4, 1, 0, 2, 0xFF, 0x47, 0xD0, 0};
+    const uint8_t xinput_360_if[9] = {9, 4, 0, 0, 2, 0xFF, 0x5D, 0x01, 0};
+
+    auto make_dev = [](uint16_t vid, uint16_t pid, uint8_t out[18]) {
+      memset(out, 0, 18);
+      out[0] = 18;
+      out[1] = 1;
+      out[8] = (uint8_t)(vid & 0xFFu);
+      out[9] = (uint8_t)(vid >> 8);
+      out[10] = (uint8_t)(pid & 0xFFu);
+      out[11] = (uint8_t)(pid >> 8);
+    };
+
+    static const uint16_t kG7WiredPids[20] = {
+        0x1003u, 0x109Bu, 0x105Du, 0x10A7u, 0x106Au,
+        0x10BAu, 0x10E2u, 0x1019u, 0x10F6u, 0x10F9u,
+        0x10BFu, 0x10C2u, 0x090Bu, 0x10DEu, 0x0923u,
+        0x0925u, 0x092Eu, 0x0930u, 0x10CBu, 0x091Fu,
+    };
+    static const uint16_t kG7DonglePids[20] = {
+        0x1004u, 0x109Cu, 0x105Eu, 0x10A8u, 0x106Bu,
+        0x10BBu, 0x10E3u, 0x1021u, 0x10F7u, 0x10FAu,
+        0x10C1u, 0x10C3u, 0x090Cu, 0x10DFu, 0x0924u,
+        0x0926u, 0x092Fu, 0x0931u, 0x10CCu, 0x0920u,
+    };
+    static const uint16_t kG7RejectedMiscPids[] = {
+        // 5 XInput fallback PIDs
+        0x100Au, 0x109Du, 0x105Fu, 0x10A9u, 0x106Cu,
+        // PC HID / XInputHID / Bootloader / PS4/Android PIDs
+        0x1022u, 0x5437u, 0x0575u, 0x6700u, 0x6701u, 0x0157u, 0x0158u, 0x015Au,
+        // 19 G7ProCE (8K PC-only) PIDs
+        0x10B7u, 0x10B8u, 0x10B9u, 0x10CDu, 0x10CEu, 0x10C5u, 0x10C6u,
+        0x10FDu, 0x10FEu, 0x10C7u, 0x10C8u, 0x10C9u, 0x10CAu, 0x1032u,
+        0x1033u, 0x1034u, 0x1035u, 0x10FBu, 0x10FCu,
+    };
+
+    uint8_t dev[18];
+    for (size_t i = 0; i < 20u; ++i) {
+      make_dev(0x3537u, kG7WiredPids[i], dev);
+      const struct gip_wired_profile* p = GipWiredMatchDescriptor(gip_if0, dev);
+      assert(p != NULL);
+      assert(p->vid == 0x3537u && p->pid == kG7WiredPids[i]);
+      assert(p->ep_in == 0x82u && p->ep_out == 0x02u);
+      assert(p->quirks == (GIP_QUIRK_POWER_BEFORE_ANNOUNCE |
+                           GIP_QUIRK_LED_AUTH_BEFORE_INPUT));
+      // Audio expansion IF 1 and Xbox 360 IF must never match
+      assert(GipWiredMatchDescriptor(gip_if1_audio, dev) == NULL);
+      assert(GipWiredMatchDescriptor(xinput_360_if, dev) == NULL);
+    }
+
+    // Negative guard: ALL 20 dongle PID 2 entries (incl. 109C/105E/10A8/1004)
+    // must be rejected even if they present FF/47/D0 on IF 0.
+    for (size_t i = 0; i < 20u; ++i) {
+      make_dev(0x3537u, kG7DonglePids[i], dev);
+      assert(GipWiredMatchDescriptor(gip_if0, dev) == NULL);
+    }
+    for (size_t i = 0;
+         i < sizeof(kG7RejectedMiscPids) / sizeof(kG7RejectedMiscPids[0]); ++i) {
+      make_dev(0x3537u, kG7RejectedMiscPids[i], dev);
+      assert(GipWiredMatchDescriptor(gip_if0, dev) == NULL);
+    }
+
+    // OHCI 17559 Interrupt IN length resolution contract
+    assert(GipWiredResolveInterruptInLength(0u, 64u) == 64u);
+    assert(GipWiredResolveInterruptInLength(18u, 64u) == 18u);
+    assert(GipWiredResolveInterruptInLength(64u, 64u) == 64u);
+    assert(GipWiredResolveInterruptInLength(999u, 64u) == 64u);
+    assert(GipWiredResolveInterruptInLength(10u, 0u) == 0u);
+
+    // Wire GIP option bit constants match xone / G7 Pro firmware
+    assert(GIP_OPT_CHUNK == 0x80u);
+    assert(GIP_OPT_CHUNK_START == 0x40u);
+    assert(GIP_OPT_INTERNAL == 0x20u);
+    assert(GIP_OPT_ACK == 0x10u);
+
+    // Full G7 Pro wired session using 64B zero-padded buffers (OHCI t->length=64)
+    make_dev(0x3537u, 0x109Bu, dev);
+    const struct gip_wired_profile* g7p = GipWiredMatchDescriptor(gip_if0, dev);
+    assert(g7p != NULL);
+    struct gip_wired_session gs;
+    GipWiredSessionInit(&gs, g7p);
+
+    uint8_t tx[GIP_OUT_PKT_MAX];
+    assert(GipWiredPopNextTx(&gs.out_q, 1u, tx) == 5u &&
+           tx[0] == GIP_CMD_POWER && tx[4] == 0x00u);
+
+    uint8_t rx64[64];
+    // Real G7 Pro status packet from vm0259_white_baseline_01.pcap: 03 20 0f 04 97 00 00 00
+    memset(rx64, 0, sizeof(rx64));
+    rx64[0] = 0x03u; rx64[1] = 0x20u; rx64[2] = 0x0Fu; rx64[3] = 0x04u;
+    rx64[4] = 0x97u;
+    assert(GipWiredSessionProcessRx(&gs, rx64, 64u) == 1);
+    assert(gs.status_connected == 1u);
+
+    // ANNOUNCE (28 B) in 64B zero-padded buffer queues IDENTIFY request
+    memset(rx64, 0, sizeof(rx64));
+    rx64[0] = GIP_CMD_ANNOUNCE; rx64[1] = GIP_OPT_INTERNAL; rx64[2] = 0x01u;
+    rx64[3] = 28u;
+    assert(GipWiredSessionProcessRx(&gs, rx64, 64u) == 1);
+    assert(GipWiredPopNextTx(&gs.out_q, 2u, tx) == 4u &&
+           tx[0] == GIP_CMD_IDENTIFY && tx[1] == GIP_OPT_INTERNAL);
+
+    // 260-byte IDENTIFY split into 5 real-wire chunks (0xF0 start, 0xA0 mid, 0xB0 last, empty end)
+    // Chunk 1: CHUNK|CHUNK_START|INTERNAL|ACK (0xF0), len=58, total=260 (varint 0x84 0x02)
+    memset(rx64, 0, sizeof(rx64));
+    rx64[0] = GIP_CMD_IDENTIFY; rx64[1] = 0xF0u; rx64[2] = 0x02u;
+    rx64[3] = 58u; rx64[4] = 0x84u; rx64[5] = 0x02u;
+    assert(GipWiredSessionProcessRx(&gs, rx64, 64u) == 1);
+    assert(!gs.handshake_ready);
+    assert(GipWiredPopNextTx(&gs.out_q, 3u, tx) == 13u &&
+           tx[0] == GIP_CMD_ACKNOWLEDGE && tx[7] == 58u && tx[8] == 0u &&
+           tx[11] == 202u && tx[12] == 0u);
+
+    // Chunk 2: CHUNK|INTERNAL (0xA0), len=58, off=58
+    memset(rx64, 0, sizeof(rx64));
+    rx64[0] = GIP_CMD_IDENTIFY; rx64[1] = 0xA0u; rx64[2] = 0x02u;
+    rx64[3] = 58u; rx64[4] = 58u;
+    assert(GipWiredSessionProcessRx(&gs, rx64, 64u) == 1);
+    assert(!gs.handshake_ready);
+
+    // Chunk 3: CHUNK|INTERNAL (0xA0), len=58, off=116
+    memset(rx64, 0, sizeof(rx64));
+    rx64[0] = GIP_CMD_IDENTIFY; rx64[1] = 0xA0u; rx64[2] = 0x02u;
+    rx64[3] = 58u; rx64[4] = 116u;
+    assert(GipWiredSessionProcessRx(&gs, rx64, 64u) == 1);
+    assert(!gs.handshake_ready);
+
+    // Chunk 4: CHUNK|INTERNAL (0xA0), len=58, off=174 (varint 0xAE 0x01)
+    memset(rx64, 0, sizeof(rx64));
+    rx64[0] = GIP_CMD_IDENTIFY; rx64[1] = 0xA0u; rx64[2] = 0x02u;
+    rx64[3] = 58u; rx64[4] = 0xAEu; rx64[5] = 0x01u;
+    assert(GipWiredSessionProcessRx(&gs, rx64, 64u) == 1);
+    assert(!gs.handshake_ready);
+
+    // Chunk 5: CHUNK|INTERNAL|ACK (0xB0), len=28, off=232 (varint 0xE8 0x01) -> completes!
+    memset(rx64, 0, sizeof(rx64));
+    rx64[0] = GIP_CMD_IDENTIFY; rx64[1] = 0xB0u; rx64[2] = 0x02u;
+    rx64[3] = 28u; rx64[4] = 0xE8u; rx64[5] = 0x01u;
+    assert(GipWiredSessionProcessRx(&gs, rx64, 64u) == 1);
+    assert(gs.handshake_ready == 1u);
+    assert(GipWiredPopNextTx(&gs.out_q, 4u, tx) == 13u &&
+           tx[0] == GIP_CMD_ACKNOWLEDGE && tx[7] == 4u && tx[8] == 1u &&
+           tx[11] == 0u && tx[12] == 0u);
+    assert(GipWiredPopNextTx(&gs.out_q, 4u, tx) == 5u && tx[0] == GIP_CMD_POWER);
+    assert(GipWiredPopNextTx(&gs.out_q, 4u, tx) == 7u && tx[0] == GIP_CMD_LED);
+    // Auth shortcut packet for G7 Pro RAM 0x2578..0x25A6
+    assert(GipWiredPopNextTx(&gs.out_q, 4u, tx) == 6u &&
+           tx[0] == GIP_CMD_AUTHENTICATE && tx[1] == GIP_OPT_INTERNAL &&
+           tx[3] == 0x02u && tx[4] == 0x01u && tx[5] == 0x00u);
+
+    // GIP_CMD_INPUT in 64B zero-padded buffer: all 14 buttons, triggers, +/- sticks
+    memset(rx64, 0, sizeof(rx64));
+    rx64[0] = GIP_CMD_INPUT; rx64[1] = 0x00u; rx64[2] = 0x05u; rx64[3] = 14u;
+    rx64[4] = 0xFCu; rx64[5] = 0xFFu; // all 14 mapped buttons
+    rx64[6] = 0xFFu; rx64[7] = 0x03u; // LT = 1023 -> 255
+    rx64[8] = 0x00u; rx64[9] = 0x00u; // RT = 0 -> 0
+    rx64[10] = 0x00u; rx64[11] = 0x80u; // LX = -32768
+    rx64[12] = 0xFFu; rx64[13] = 0x7Fu; // LY = 32767
+    rx64[14] = 0x12u; rx64[15] = 0x34u; // RX = 0x3412
+    rx64[16] = 0xFEu; rx64[17] = 0xCAu; // RY = -13570
+    assert(GipWiredSessionProcessRx(&gs, rx64, 64u) == 1);
+    assert(gs.input_ready == 1u);
+    assert(gs.gamepad.buttons == 0xF3FFu);
+    assert(gs.gamepad.trigger_left == 255u && gs.gamepad.trigger_right == 0u);
+    assert(gs.gamepad.stick_lx == -32768 && gs.gamepad.stick_ly == 32767);
+    assert(gs.gamepad.stick_rx == 0x3412 && gs.gamepad.stick_ry == (int16_t)0xCAFE);
+
+    // Guide virtual key down/up in 64B zero-padded buffer
+    memset(rx64, 0, sizeof(rx64));
+    rx64[0] = GIP_CMD_VIRTUAL_KEY; rx64[1] = GIP_OPT_INTERNAL; rx64[2] = 0x06u;
+    rx64[3] = 0x02u; rx64[4] = 0x01u; rx64[5] = 0x5Bu;
+    assert(GipWiredSessionProcessRx(&gs, rx64, 64u) == 1);
+    assert(gs.guide_pressed == 1u);
+    rx64[4] = 0x00u;
+    assert(GipWiredSessionProcessRx(&gs, rx64, 64u) == 1);
+    assert(gs.guide_pressed == 0u);
+
+    // Rumble queue & disconnected status
+    GipWiredQueueRumble(&gs.out_q, 0xFFFFu, 0x4000u);
+    assert(GipWiredPopNextTx(&gs.out_q, 100u, tx) == 13u &&
+           tx[0] == GIP_CMD_RUMBLE && tx[8] == 100u && tx[9] == 25u);
+    GipWiredQueueRumble(&gs.out_q, 0u, 0u);
+    assert(GipWiredPopNextTx(&gs.out_q, 120u, tx) == 13u &&
+           tx[0] == GIP_CMD_RUMBLE && tx[8] == 0u && tx[9] == 0u);
+    memset(rx64, 0, sizeof(rx64));
+    rx64[0] = GIP_CMD_STATUS; rx64[1] = GIP_OPT_INTERNAL; rx64[2] = 0x07u;
+    rx64[3] = 0x04u; rx64[4] = 0x00u;
+    assert(GipWiredSessionProcessRx(&gs, rx64, 64u) == 1);
+    assert(gs.status_connected == 0u);
   }
   printf("ALL_HOST_TESTS_PASSED\n");
   return 0;

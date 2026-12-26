@@ -35,8 +35,8 @@ extern "C" {
 #define GIP_CMD_SERIAL_NUM   0x1Eu
 #define GIP_CMD_INPUT        0x20u
 
-#define GIP_OPT_CHUNK_START  0x80u
-#define GIP_OPT_CHUNK        0x40u
+#define GIP_OPT_CHUNK        0x80u
+#define GIP_OPT_CHUNK_START  0x40u
 #define GIP_OPT_INTERNAL     0x20u
 #define GIP_OPT_ACK          0x10u
 
@@ -114,14 +114,23 @@ struct gip_wired_session {
   uint8_t read_seen;
   uint8_t init_kick_sent;
   uint8_t guide_pressed;
+  uint8_t status_connected;
   struct gip_wired_xinput_state gamepad;
   struct gip_output_queue out_q;
 };
 
-// Matches Xbox 360 USB interface & device descriptors against the 8 trusted
+// Matches Xbox 360 USB interface & device descriptors against the 28 trusted
 // wired GIP controller profiles (Interface 0, 0xFF/0x47/0xD0, >= 2 endpoints).
 const struct gip_wired_profile* GipWiredMatchDescriptor(
     const uint8_t* ifdesc, const uint8_t* devdesc);
+
+// Resolves OHCI interrupt IN transfer length safely when the controller driver
+// leaves t->length unchanged at max_len (or reports 0/out-of-bounds).
+static inline uint32_t GipWiredResolveInterruptInLength(uint32_t raw_len,
+                                                        uint32_t max_len) {
+  if (max_len == 0u) return 0u;
+  return (raw_len > 0u && raw_len <= max_len) ? raw_len : max_len;
+}
 
 // Returns all profiles table (for inspection / unit testing).
 const struct gip_wired_profile* GipWiredGetProfiles(size_t* out_count);

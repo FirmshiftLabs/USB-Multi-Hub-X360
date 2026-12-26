@@ -75,3 +75,11 @@ void DiagnosticsWorkerGap(DWORD gap_ms);
 void DiagnosticsTick();
 void DiagnosticsEnsureLogPathReady();
 bool DiagnosticsSettingsPath(char* output, DWORD capacity);
+
+extern "C" void HubDiagnosticsXboxInput(uint32_t stage, uint32_t slot,
+                                        uint32_t vid_pid, uint32_t ep_open,
+                                        uint32_t rx_pkts, uint32_t tx_pkts,
+                                        uint32_t gip_frames,
+                                        uint32_t state_user,
+                                        uint32_t last_rx_hdr,
+                                        uint32_t in_errs);

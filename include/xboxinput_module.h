@@ -2,6 +2,8 @@
 #ifndef USB_MULTI_HUB_XBOXINPUT_MODULE_H
 #define USB_MULTI_HUB_XBOXINPUT_MODULE_H
 
+#include <stdint.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -21,6 +23,13 @@ int XboxInputGetConnectedCount(void);
 
 // Returns 1 if a USB device node is currently owned or being removed by XboxInput.
 int XboxInputOwnsDeviceNode(const void* node);
+
+// Queues a compact XboxInput milestone diagnostic event (non-blocking, bounded).
+void HubDiagnosticsXboxInput(uint32_t stage, uint32_t slot, uint32_t vid_pid,
+                             uint32_t ep_open, uint32_t rx_pkts,
+                             uint32_t tx_pkts, uint32_t gip_frames,
+                             uint32_t state_user, uint32_t last_rx_hdr,
+                             uint32_t in_errs);
 
 #ifdef __cplusplus
 }

@@ -51,6 +51,7 @@ enum EventType {
   kEventWorkerGap = 12,
   kEventMicDiag = 13,
   kEventBootStage = 14,
+  kEventXboxInput = 15,
 };
 
 struct Event {
@@ -237,6 +238,18 @@ static const char* StageName(DWORD stage) {
   return stage < sizeof(names) / sizeof(names[0]) ? names[stage] : "unknown";
 }
 
+static const char* XboxInputStageName(DWORD stage) {
+  switch (stage) {
+    case 1: return "attach";
+    case 2: return "open_fail";
+    case 3: return "fallback";
+    case 4: return "bound";
+    case 5: return "input";
+    case 6: return "remove";
+    default: return "unknown";
+  }
+}
+
 static void WriteFormat(TextBuffer& out, size_t index, const uac::Format& f) {
   out.Append(
       "  format[%u] uac=%u cfg=%u ac_if=%u as_if=%u alt=%u channels=%u "
@@ -366,6 +379,16 @@ static void WriteEvent(TextBuffer& out, const Event& event) {
     case kEventBootStage:
       out.Append("tick=%lu event=boot_stage tag=%s a=%lu b=%lu\n",
                  event.tick, (const char*)event.payload, v[0], v[1]);
+      break;
+    case kEventXboxInput:
+      out.Append(
+          "tick=%lu event=xboxinput stage=%s slot=%lu vid=%04lx pid=%04lx "
+          "ep_in=0x%02lx ep_out=0x%02lx open=0x%02lx rx=%lu tx=%lu "
+          "frames=%lu errs=%lu state=0x%02lx user=%lu hdr=0x%08lx\n",
+          event.tick, XboxInputStageName(v[0]), v[1], (v[2] >> 16) & 0xFFFFul,
+          v[2] & 0xFFFFul, (v[3] >> 16) & 0xFFul, (v[3] >> 8) & 0xFFul,
+          v[3] & 0xFFul, v[4], v[5], v[6], v[9], (v[7] >> 8) & 0xFFul,
+          v[7] & 0xFFul, v[8]);
       break;
   }
 }
@@ -643,6 +666,22 @@ void DiagnosticsStorage(const char* tag, DWORD a, DWORD b) {
 void DiagnosticsWorkerGap(DWORD gap_ms) {
   DWORD values[1] = {gap_ms};
   Queue(kEventWorkerGap, values, 1, 0, 0);
+}
+
+extern "C" void HubDiagnosticsXboxInput(uint32_t stage, uint32_t slot,
+                                        uint32_t vid_pid, uint32_t ep_open,
+                                        uint32_t rx_pkts, uint32_t tx_pkts,
+                                        uint32_t gip_frames,
+                                        uint32_t state_user,
+                                        uint32_t last_rx_hdr,
+                                        uint32_t in_errs) {
+  DWORD values[10] = {
+      (DWORD)stage,      (DWORD)slot,       (DWORD)vid_pid,
+      (DWORD)ep_open,    (DWORD)rx_pkts,    (DWORD)tx_pkts,
+      (DWORD)gip_frames, (DWORD)state_user, (DWORD)last_rx_hdr,
+      (DWORD)in_errs,
+  };
+  Queue(kEventXboxInput, values, 10, 0, 0);
 }
 
 static bool HasPendingEvents() {

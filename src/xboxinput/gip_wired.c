@@ -24,6 +24,67 @@ static const struct gip_wired_profile kWiredProfiles[] = {
          GIP_QUIRK_READ_BEFORE_INIT | GIP_QUIRK_DISABLE_AUDIO_INTERFACE |
          GIP_QUIRK_RUMBLE_SETUP,
      "PowerA Spectra Infinity"},
+    /* GameSir G7 Pro wired 250Hz Xbox GIP (Native PID 1 only; never claim dongle PID 2). */
+    {0x3537u, 0x1003u, 0x82u, 0x02u,
+     GIP_QUIRK_POWER_BEFORE_ANNOUNCE | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
+     "GameSir G7 Pro (White)"},
+    {0x3537u, 0x109Bu, 0x82u, 0x02u,
+     GIP_QUIRK_POWER_BEFORE_ANNOUNCE | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
+     "GameSir G7 Pro (Shadow Ember)"},
+    {0x3537u, 0x105Du, 0x82u, 0x02u,
+     GIP_QUIRK_POWER_BEFORE_ANNOUNCE | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
+     "GameSir G7 Pro (ZZZ)"},
+    {0x3537u, 0x10A7u, 0x82u, 0x02u,
+     GIP_QUIRK_POWER_BEFORE_ANNOUNCE | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
+     "GameSir G7 Pro (Wuchang)"},
+    {0x3537u, 0x106Au, 0x82u, 0x02u,
+     GIP_QUIRK_POWER_BEFORE_ANNOUNCE | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
+     "GameSir G7 Pro (Dragon's Dogma)"},
+    {0x3537u, 0x10BAu, 0x82u, 0x02u,
+     GIP_QUIRK_POWER_BEFORE_ANNOUNCE | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
+     "GameSir G7 Pro (Amazon)"},
+    {0x3537u, 0x10E2u, 0x82u, 0x02u,
+     GIP_QUIRK_POWER_BEFORE_ANNOUNCE | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
+     "GameSir G7 Pro (Gradient Silver)"},
+    {0x3537u, 0x1019u, 0x82u, 0x02u,
+     GIP_QUIRK_POWER_BEFORE_ANNOUNCE | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
+     "GameSir G7 Pro (Gradient Pink)"},
+    {0x3537u, 0x10F6u, 0x82u, 0x02u,
+     GIP_QUIRK_POWER_BEFORE_ANNOUNCE | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
+     "GameSir G7 Pro (Silver)"},
+    {0x3537u, 0x10F9u, 0x82u, 0x02u,
+     GIP_QUIRK_POWER_BEFORE_ANNOUNCE | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
+     "GameSir G7 Pro (Blue)"},
+    {0x3537u, 0x10BFu, 0x82u, 0x02u,
+     GIP_QUIRK_POWER_BEFORE_ANNOUNCE | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
+     "GameSir G7 Pro (Purple)"},
+    {0x3537u, 0x10C2u, 0x82u, 0x02u,
+     GIP_QUIRK_POWER_BEFORE_ANNOUNCE | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
+     "GameSir G7 Pro (Orange)"},
+    {0x3537u, 0x090Bu, 0x82u, 0x02u,
+     GIP_QUIRK_POWER_BEFORE_ANNOUNCE | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
+     "GameSir G7 Pro (Gradient Gray)"},
+    {0x3537u, 0x10DEu, 0x82u, 0x02u,
+     GIP_QUIRK_POWER_BEFORE_ANNOUNCE | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
+     "GameSir G7 Pro (Aimlabs)"},
+    {0x3537u, 0x0923u, 0x82u, 0x02u,
+     GIP_QUIRK_POWER_BEFORE_ANNOUNCE | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
+     "GameSir G7 Pro (Sunset Boulevard)"},
+    {0x3537u, 0x0925u, 0x82u, 0x02u,
+     GIP_QUIRK_POWER_BEFORE_ANNOUNCE | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
+     "GameSir G7 Pro (Ocean Breeze)"},
+    {0x3537u, 0x092Eu, 0x82u, 0x02u,
+     GIP_QUIRK_POWER_BEFORE_ANNOUNCE | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
+     "GameSir G7 Pro (Black Pink)"},
+    {0x3537u, 0x0930u, 0x82u, 0x02u,
+     GIP_QUIRK_POWER_BEFORE_ANNOUNCE | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
+     "GameSir G7 Pro (Black Red)"},
+    {0x3537u, 0x10CBu, 0x82u, 0x02u,
+     GIP_QUIRK_POWER_BEFORE_ANNOUNCE | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
+     "GameSir G7 Pro (Mecha Break)"},
+    {0x3537u, 0x091Fu, 0x82u, 0x02u,
+     GIP_QUIRK_POWER_BEFORE_ANNOUNCE | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
+     "GameSir G7 Pro (RuLong)"},
 };
 
 const struct gip_wired_profile* GipWiredGetProfiles(size_t* out_count) {
@@ -290,7 +351,8 @@ int GipWiredSessionProcessRx(struct gip_wired_session* s, const uint8_t* buf,
       }
     }
 
-    if (opts & GIP_OPT_ACK) {
+    if (((opts & GIP_OPT_ACK) != 0u) ||
+        (is_chunk && payload_len > 0u && remaining == 0u)) {
       uint16_t p16 = (progress <= 0xFFFFu) ? (uint16_t)progress : 0xFFFFu;
       uint16_t r16 = (remaining <= 0xFFFFu) ? (uint16_t)remaining : 0xFFFFu;
       queue_ack(s, cmd, opts, seq, p16, r16);
@@ -298,6 +360,10 @@ int GipWiredSessionProcessRx(struct gip_wired_session* s, const uint8_t* buf,
 
     if (cmd == GIP_CMD_ANNOUNCE) {
       queue_identify_req(s);
+    } else if (cmd == GIP_CMD_STATUS) {
+      if (payload_len >= 1u) {
+        s->status_connected = (payload[0] & 0x80u) ? 1u : 0u;
+      }
     } else if (cmd == GIP_CMD_IDENTIFY) {
       if ((!is_chunk || remaining == 0u) && !s->identify_completed) {
         complete_identify_handshake(s);

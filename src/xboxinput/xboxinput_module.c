@@ -110,6 +110,17 @@ struct xi_slot {
   uint8_t audio_if_disabled;
   uint8_t in_started;
   uint8_t fallback_power_sent;
+  uint8_t ep_in;
+  uint8_t ep_out;
+  uint8_t diag_attach_logged;
+  uint8_t diag_bound_logged;
+  uint8_t diag_input_logged;
+
+  volatile uint32_t rx_usb_pkts;
+  volatile uint32_t rx_in_errs;
+  volatile uint32_t tx_usb_pkts;
+  uint32_t rx_gip_frames;
+  uint32_t last_rx_hdr;
 
   struct xi_rx_entry rx_ring[XI_RX_RING_CAP];
   volatile uint32_t rx_head;
@@ -132,6 +143,24 @@ struct xi_slot {
   volatile uint32_t rumble_pending;
   volatile uint16_t rumble_left_u16;
   volatile uint16_t rumble_right_u16;
+};
+
+typedef char xi_chk_in_buf[offsetof(struct xi_slot, in_buf) == 0u ? 1 : -1];
+typedef char xi_chk_out_buf[offsetof(struct xi_slot, out_buf) == 128u ? 1 : -1];
+typedef char xi_chk_ctrl_buf[offsetof(struct xi_slot, ctrl_buf) == 256u ? 1 : -1];
+typedef char xi_chk_node_off[offsetof(struct xi_slot, node) == 384u ? 1 : -1];
+typedef char xi_chk_slot_align[(sizeof(struct xi_slot) % 128u) == 0u ? 1 : -1];
+
+struct xi_remove_diag {
+  volatile uint32_t pending;
+  uint32_t vid_pid;
+  uint32_t ep_open;
+  uint32_t rx_pkts;
+  uint32_t tx_pkts;
+  uint32_t gip_frames;
+  uint32_t state_user;
+  uint32_t last_rx_hdr;
+  uint32_t in_errs;
 };
 
 struct xi_usbd_call {
@@ -172,6 +201,7 @@ static struct kdpc360 g_xi_call_dpc;
 static void (*g_xi_reset_all_unrec)(void* ctx);
 
 static struct xi_slot g_xi_slots[XI_MAX_SLOTS];
+static struct xi_remove_diag g_xi_remove_diag[XI_MAX_SLOTS];
 static const struct gip_wired_profile* g_xi_pending_profile;
 static int g_xi_pending_slot = -1;
 
@@ -228,6 +258,50 @@ static uint16_t xi_swap16(uint16_t v) {
   return (uint16_t)((v << 8) | (v >> 8));
 }
 
+static void xi_dma_flush_invalidate(const void* ptr, uint32_t bytes) {
+  if (!ptr || !bytes) return;
+  uintptr_t start = (uintptr_t)ptr & ~(uintptr_t)127u;
+  uintptr_t end = ((uintptr_t)ptr + bytes + 127u) & ~(uintptr_t)127u;
+  for (uintptr_t a = start; a < end; a += 128u) {
+    __asm__ __volatile__("dcbf 0, %0" :: "r"(a) : "memory");
+  }
+  __asm__ __volatile__("sync" ::: "memory");
+}
+
+static uint32_t xi_pack_vid_pid(const struct xi_slot* s) {
+  if (!s || !s->profile) return 0u;
+  return ((uint32_t)s->profile->vid << 16) | (uint32_t)s->profile->pid;
+}
+
+static uint32_t xi_pack_ep_open(const struct xi_slot* s) {
+  uint32_t open_mask = 0u;
+  if (s->open_status[0] >= 0) open_mask |= 0x01u;
+  if (s->open_status[1] >= 0) open_mask |= 0x02u;
+  if (s->open_status[2] >= 0) open_mask |= 0x04u;
+  return ((uint32_t)s->ep_in << 16) | ((uint32_t)s->ep_out << 8) | open_mask;
+}
+
+static uint32_t xi_pack_state_user(const struct xi_slot* s) {
+  uint32_t state = 0u;
+  if (s->added) state |= 0x01u;
+  if (s->sess.handshake_ready) state |= 0x02u;
+  if (s->sess.input_ready) state |= 0x04u;
+  if (s->sess.status_connected) state |= 0x08u;
+  if (s->bind_queued) state |= 0x10u;
+  if (s->bound) state |= 0x20u;
+  if (s->xpad_active) state |= 0x40u;
+  if (s->gone) state |= 0x80u;
+  return (state << 8) | (s->user_index & 0xFFu);
+}
+
+static void xi_log_slot_event(uint32_t stage, int slot_idx,
+                              const struct xi_slot* s) {
+  HubDiagnosticsXboxInput(stage, (uint32_t)slot_idx, xi_pack_vid_pid(s),
+                          xi_pack_ep_open(s), s->rx_usb_pkts, s->tx_usb_pkts,
+                          s->rx_gip_frames, xi_pack_state_user(s),
+                          s->last_rx_hdr, s->rx_in_errs);
+}
+
 static void xi_flush_dcache(const void* ptr, uint32_t bytes) {
   if (!ptr || !bytes) return;
   uintptr_t start = (uintptr_t)ptr & ~(uintptr_t)127u;
@@ -266,7 +340,8 @@ static struct xi_slot* xi_slot_by_user(uint32_t user) {
 
 static void xi_submit_in_on_dpc(struct xi_slot* s) {
   if (!s || !s->node || s->gone || g_xi_stop) return;
-  memset(s->in_buf, 0, 64u);
+  memset(s->in_buf, 0, sizeof(s->in_buf));
+  xi_dma_flush_invalidate(s->in_buf, sizeof(s->in_buf));
   s->in_xfer.buffer = s->in_buf;
   s->in_xfer.length = 64u;
   s->in_xfer.flags = 1u;
@@ -300,6 +375,7 @@ static void xi_drain_calls_on_dpc(void) {
                 ? &g_xi_slots[c->slot_idx]
                 : NULL;
         if (s && s->node == c->node && !s->gone && !g_xi_stop) {
+          xi_dma_flush_invalidate(s->out_buf, sizeof(s->out_buf));
           s->out_xfer.buffer = s->out_buf;
           s->out_xfer.length = c->len;
           s->out_xfer.flags = 1u;
@@ -396,8 +472,9 @@ XI_BODY long XiInDoneC(struct usbd_transfer* t, long status) {
   if (s && !s->gone) {
     if (status >= 0) {
       s->consecutive_in_errs = 0u;
-      uint32_t rx_len = t->length;
-      if (rx_len > 64u) rx_len = 64u;
+      s->rx_usb_pkts++;
+      xi_dma_flush_invalidate(s->in_buf, sizeof(s->in_buf));
+      uint32_t rx_len = GipWiredResolveInterruptInLength(t->length, 64u);
       if (rx_len > 0u && (s->rx_head - s->rx_tail) < XI_RX_RING_CAP) {
         struct xi_rx_entry* e = &s->rx_ring[s->rx_head % XI_RX_RING_CAP];
         memcpy(e->data, s->in_buf, rx_len);
@@ -407,6 +484,7 @@ XI_BODY long XiInDoneC(struct usbd_transfer* t, long status) {
       }
     } else if ((uint32_t)status != XI_STATUS_CANCELLED) {
       s->consecutive_in_errs++;
+      s->rx_in_errs++;
     }
 
     if ((uint32_t)status != XI_STATUS_CANCELLED && s->node && !s->gone &&
@@ -512,13 +590,32 @@ XI_BODY void XiAddDeviceC(void* node) {
   struct xi_slot* s = &g_xi_slots[slot_idx];
   memset(s, 0, sizeof(*s));
   s->profile = prof;
+  s->ep_in = prof->ep_in;
+  s->ep_out = prof->ep_out;
+  s->user_index = 0xFFu;
   g_xi_usbd.add_device_complete(node, 0);
 
   s->open_status[0] = g_xi_usbd.open_default_endpoint(node, &s->ctrl_xfer);
   s->open_status[1] = g_xi_usbd.open_endpoint(
-      node, USBD_TYPE_INTERRUPT, prof->ep_in, 64, 4, &s->in_xfer);
+      node, USBD_TYPE_INTERRUPT, s->ep_in, 64, 4, &s->in_xfer);
   s->open_status[2] = g_xi_usbd.open_endpoint(
-      node, USBD_TYPE_INTERRUPT, prof->ep_out, 64, 4, &s->out_xfer);
+      node, USBD_TYPE_INTERRUPT, s->ep_out, 64, 4, &s->out_xfer);
+
+  /* If both preferred endpoints failed, try the alternate GIP pair once. */
+  if (s->open_status[1] < 0 && s->open_status[2] < 0) {
+    uint8_t alt_in = (s->ep_in == 0x82u) ? 0x81u : 0x82u;
+    uint8_t alt_out = (s->ep_out == 0x02u) ? 0x01u : 0x02u;
+    int32_t st_in = g_xi_usbd.open_endpoint(
+        node, USBD_TYPE_INTERRUPT, alt_in, 64, 4, &s->in_xfer);
+    int32_t st_out = g_xi_usbd.open_endpoint(
+        node, USBD_TYPE_INTERRUPT, alt_out, 64, 4, &s->out_xfer);
+    if (st_in >= 0 || st_out >= 0) {
+      s->ep_in = alt_in;
+      s->ep_out = alt_out;
+      s->open_status[1] = st_in;
+      s->open_status[2] = st_out;
+    }
+  }
 
   if (s->open_status[0] < 0 || s->open_status[1] < 0 || s->open_status[2] < 0) {
     s->gone = 1u;
@@ -527,9 +624,9 @@ XI_BODY void XiAddDeviceC(void* node) {
   GipWiredSessionInit(&s->sess, prof);
   s->attach_ms = xi_now_ms();
   s->context = XI_CONTEXT_BASE + (uint32_t)slot_idx;
+  s->node = node;
   XI_BARRIER();
   s->added = 1u;
-  s->node = node;
 }
 
 static void xi_close_next(struct xi_slot* s) {
@@ -617,6 +714,19 @@ XI_BODY void XiRemoveDeviceC(void* node) {
 
   target->gone = 1u;
   target->xpad_active = 0u;
+  {
+    struct xi_remove_diag* rd = &g_xi_remove_diag[slot_idx];
+    rd->vid_pid = xi_pack_vid_pid(target);
+    rd->ep_open = xi_pack_ep_open(target);
+    rd->rx_pkts = target->rx_usb_pkts;
+    rd->tx_pkts = target->tx_usb_pkts;
+    rd->gip_frames = target->rx_gip_frames;
+    rd->state_user = xi_pack_state_user(target);
+    rd->last_rx_hdr = target->last_rx_hdr;
+    rd->in_errs = target->rx_in_errs;
+    XI_BARRIER();
+    __atomic_store_n(&rd->pending, 1u, __ATOMIC_RELEASE);
+  }
   target->node = NULL;
   target->removing = node;
   target->close_step = 0u;
@@ -931,8 +1041,28 @@ XI_BODY uint32_t XiDriverThreadC(void* context) {
     int any_active = 0;
 
     for (int i = 0; i < XI_MAX_SLOTS; ++i) {
+      struct xi_remove_diag* rd = &g_xi_remove_diag[i];
+      if (__atomic_load_n(&rd->pending, __ATOMIC_ACQUIRE)) {
+        HubDiagnosticsXboxInput(6u, (uint32_t)i, rd->vid_pid, rd->ep_open,
+                                rd->rx_pkts, rd->tx_pkts, rd->gip_frames,
+                                rd->state_user, rd->last_rx_hdr, rd->in_errs);
+        __atomic_store_n(&rd->pending, 0u, __ATOMIC_RELEASE);
+      }
+    }
+
+    for (int i = 0; i < XI_MAX_SLOTS; ++i) {
       struct xi_slot* s = &g_xi_slots[i];
-      if (!s->added || s->gone || !s->node) continue;
+      if (!s->added || !s->node) continue;
+
+      if (!s->diag_attach_logged) {
+        s->diag_attach_logged = 1u;
+        uint32_t st = (s->open_status[0] < 0 || s->open_status[1] < 0 ||
+                       s->open_status[2] < 0)
+                          ? 2u
+                          : 1u;
+        xi_log_slot_event(st, i, s);
+      }
+      if (s->gone) continue;
       any_active = 1;
 
       if (s->open_status[0] < 0 || s->open_status[1] < 0 ||
@@ -982,12 +1112,20 @@ XI_BODY uint32_t XiDriverThreadC(void* context) {
         memcpy(local, e->data, n);
         XI_BARRIER();
         s->rx_tail++;
-        GipWiredSessionProcessRx(&s->sess, local, n);
+        if (n >= 4u) {
+          uint32_t hdr = ((uint32_t)local[0] << 24) |
+                         ((uint32_t)local[1] << 16) |
+                         ((uint32_t)local[2] << 8) | (uint32_t)local[3];
+          if (hdr != 0u) s->last_rx_hdr = hdr;
+        }
+        int decoded = GipWiredSessionProcessRx(&s->sess, local, n);
+        if (decoded > 0) s->rx_gip_frames += (uint32_t)decoded;
       }
 
       /* 4. Bind in XAM once handshake or input arrives (installing hooks first) */
       if (!s->bind_queued && !s->bound && !s->xpad_active &&
-          (s->sess.handshake_ready || s->sess.input_ready)) {
+          (s->sess.handshake_ready || s->sess.input_ready ||
+           (s->fallback_power_sent && s->sess.status_connected))) {
         if (xi_ensure_hooks_installed()) {
           s->bind_queued = 1u;
           XI_BARRIER();
@@ -997,18 +1135,33 @@ XI_BODY uint32_t XiDriverThreadC(void* context) {
         }
       } else if (!s->bind_queued && !s->bound && !s->fallback_power_sent &&
                  (now_ms - s->attach_ms) >= XI_FALLBACK_POWER_MS) {
-        /* Fallback power/LED kick if an already-awake pad skipped ANNOUNCE */
+        /* Fallback power/LED/(optional auth) kick if an already-awake pad skipped ANNOUNCE */
         static const uint8_t kFallbackPwr[5] = {GIP_CMD_POWER, GIP_OPT_INTERNAL,
                                                 0x7Eu, 0x01u, 0x00u};
         static const uint8_t kFallbackLed[7] = {
             GIP_CMD_LED, GIP_OPT_INTERNAL, 0x7Fu, 0x03u, 0x00u, 0x01u, 0x14u};
+        static const uint8_t kFallbackAuth[6] = {
+            GIP_CMD_AUTHENTICATE, GIP_OPT_INTERNAL, 0x7Du, 0x02u, 0x01u, 0x00u};
         GipWiredQueueProto(&s->sess.out_q, kFallbackPwr, 5u);
         GipWiredQueueProto(&s->sess.out_q, kFallbackLed, 7u);
+        if (s->profile &&
+            (s->profile->quirks & GIP_QUIRK_LED_AUTH_BEFORE_INPUT)) {
+          GipWiredQueueProto(&s->sess.out_q, kFallbackAuth, 6u);
+        }
         s->fallback_power_sent = 1u;
+        xi_log_slot_event(3u, i, s);
       }
 
       /* 5. Push gamepad + Guide state to lockless read hook struct */
       if (s->xpad_active) {
+        if (!s->diag_bound_logged) {
+          s->diag_bound_logged = 1u;
+          xi_log_slot_event(4u, i, s);
+        }
+        if (s->sess.input_ready && !s->diag_input_logged) {
+          s->diag_input_logged = 1u;
+          xi_log_slot_event(5u, i, s);
+        }
         xi_update_slot_gamepad(i, s, now_ms);
         if (s->rumble_pending) {
           uint16_t rl = s->rumble_left_u16;
@@ -1023,11 +1176,15 @@ XI_BODY uint32_t XiDriverThreadC(void* context) {
         uint8_t tx_buf[GIP_OUT_PKT_MAX];
         uint8_t tx_len = GipWiredPopNextTx(&s->sess.out_q, now_ms, tx_buf);
         if (tx_len > 0u) {
+          memset(s->out_buf, 0, GIP_OUT_PKT_MAX);
           memcpy(s->out_buf, tx_buf, tx_len);
+          xi_dma_flush_invalidate(s->out_buf, sizeof(s->out_buf));
           s->out_inflight = 1u;
           XI_BARRIER();
-          if (!xi_post_call(XI_CALL_OUT_SUBMIT, i, s->node, NULL, tx_len,
-                            NULL)) {
+          if (xi_post_call(XI_CALL_OUT_SUBMIT, i, s->node, NULL, tx_len,
+                           NULL)) {
+            s->tx_usb_pkts++;
+          } else {
             s->out_inflight = 0u;
           }
         }
@@ -1104,6 +1261,7 @@ int XboxInputModuleInit(void* module_handle) {
   }
 
   memset(g_xi_slots, 0, sizeof(g_xi_slots));
+  memset(g_xi_remove_diag, 0, sizeof(g_xi_remove_diag));
   memset(g_xi_calls, 0, sizeof(g_xi_calls));
   memset(g_xi_xam_queue, 0, sizeof(g_xi_xam_queue));
   g_xi_call_head = g_xi_call_tail = g_xi_drain_busy = 0u;
