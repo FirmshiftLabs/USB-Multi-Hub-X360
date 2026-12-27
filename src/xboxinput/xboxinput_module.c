@@ -24,6 +24,9 @@
 #include "usbd.h"
 #include "xboxinput_module.h"
 
+extern void HubDiagnosticsBootStage(const char* tag, uint32_t a, uint32_t b);
+extern void HubDiagnosticsFlushNow(void);
+
 #define XI_BARRIER() __asm__ __volatile__("lwsync" ::: "memory")
 
 /* Kernel 17559 signatures (verified at init) */
@@ -42,6 +45,8 @@
 
 #define XI_DRV_THREAD_FLAGS      (0x2u | ((1u << 2) << 24))
 #define XI_DRV_THREAD_STACK      0x8000u
+#define XI_THREAD_PRIORITY       9u
+#define XI_KTHREAD_PRIORITY_BASE 0xC9u
 #define XI_XAM_THREAD_FLAGS      (0x2u | ((1u << 4) << 24))
 #define XI_XAM_THREAD_STACK      0x4000u
 
@@ -115,6 +120,7 @@ struct xi_slot {
   uint8_t diag_attach_logged;
   uint8_t diag_bound_logged;
   uint8_t diag_input_logged;
+  uint8_t diag_hook_logged;
 
   volatile uint32_t rx_usb_pkts;
   volatile uint32_t rx_in_errs;
@@ -169,7 +175,6 @@ struct xi_remove_diag {
 enum {
   XI_MATCH_ERR_NO_SLOT = 7u,
   XI_MATCH_ERR_STOPPING = 8u,
-  XI_MATCH_ERR_DRY_RUN = 9u,
 };
 
 struct xi_match_diag {
@@ -276,6 +281,19 @@ static uint64_t xi_now_ms(void) {
   int64_t t = 0;
   KeQuerySystemTime(&t);
   return (uint64_t)t / 10000u;
+}
+
+static uint8_t* xi_current_kthread(void) {
+  uint32_t pcr;
+  __asm__ __volatile__("mr %0, 13" : "=r"(pcr));
+  return *(uint8_t**)((uintptr_t)pcr + 0x100u);
+}
+
+static void xi_raise_priority(void) {
+  uint8_t* kt = xi_current_kthread();
+  if (!kt) return;
+  KeSetBasePriorityThread(
+      kt, (uint32_t)(XI_THREAD_PRIORITY - kt[XI_KTHREAD_PRIORITY_BASE]));
 }
 
 static uint16_t xi_swap16(uint16_t v) {
@@ -646,12 +664,6 @@ XI_BODY uint32_t XiMatchC(const uint8_t* ifdesc, const uint8_t* devdesc,
       GipWiredMatchDescriptorEx(ifdesc, devdesc, &reason);
   if (!prof) {
     xi_record_match_diag(call_idx, ifdesc, devdesc, 0u, (uint32_t)reason,
-                         flags_self);
-    return 0u;
-  }
-
-  if (prof->vid == 0x3537u) {
-    xi_record_match_diag(call_idx, ifdesc, devdesc, 0u, XI_MATCH_ERR_DRY_RUN,
                          flags_self);
     return 0u;
   }
@@ -1136,6 +1148,7 @@ XI_BODY uint32_t XiDriverThreadC(void* context) {
     xi_sleep_ms(50u);
   }
   if (!g_xi_stop && !HubIsUnloading()) {
+    xi_raise_priority();
     for (int w = 0;
          w < 20 && !g_xi_driver_linked && !g_xi_stop && !HubIsUnloading();
          ++w) {
@@ -1216,6 +1229,7 @@ XI_BODY uint32_t XiDriverThreadC(void* context) {
                           ? 2u
                           : 1u;
         xi_log_slot_event(st, i, s);
+        HubDiagnosticsFlushNow();
       }
       if (s->gone) continue;
       any_active = 1;
@@ -1281,7 +1295,20 @@ XI_BODY uint32_t XiDriverThreadC(void* context) {
       if (!s->bind_queued && !s->bound && !s->xpad_active &&
           (s->sess.handshake_ready || s->sess.input_ready ||
            (s->fallback_power_sent && s->sess.status_connected))) {
-        if (xi_ensure_hooks_installed()) {
+        int log_hook = !s->diag_hook_logged;
+        if (log_hook) {
+          s->diag_hook_logged = 1u;
+          HubDiagnosticsBootStage("xi_pre_hook", (uint32_t)i,
+                                  g_xi_hooks_ready ? 1u : 0u);
+          HubDiagnosticsFlushNow();
+        }
+        int ok = xi_ensure_hooks_installed();
+        if (log_hook) {
+          HubDiagnosticsBootStage("xi_post_hook", (uint32_t)(ok ? 1u : 0u),
+                                  (uint32_t)i);
+          HubDiagnosticsFlushNow();
+        }
+        if (ok) {
           s->bind_queued = 1u;
           XI_BARRIER();
           if (!xi_xam_request(XI_REQ_BIND, i)) {
@@ -1312,10 +1339,12 @@ XI_BODY uint32_t XiDriverThreadC(void* context) {
         if (!s->diag_bound_logged) {
           s->diag_bound_logged = 1u;
           xi_log_slot_event(4u, i, s);
+          HubDiagnosticsFlushNow();
         }
         if (s->sess.input_ready && !s->diag_input_logged) {
           s->diag_input_logged = 1u;
           xi_log_slot_event(5u, i, s);
+          HubDiagnosticsFlushNow();
         }
         xi_update_slot_gamepad(i, s, now_ms);
         if (s->rumble_pending) {

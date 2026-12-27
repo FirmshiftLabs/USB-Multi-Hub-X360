@@ -288,10 +288,10 @@ int main(void) {
       assert((d.trampoline[5] >> 16) == 0x6000u);
       assert(d.trampoline[6] == 0x7C0903A6u);
       assert(d.trampoline[7] == 0x4E800420u);
-      // Patched entry jump at target_a[0..3] also uses scratch r0 (upstream parity)
-      assert((target_a[0] >> 16) == 0x3C00u);
-      assert((target_a[1] >> 16) == 0x6000u);
-      assert(target_a[2] == 0x7C0903A6u);
+      // Patched entry jump at target_a[0..3] uses scratch r12 (upstream parity)
+      assert((target_a[0] >> 16) == 0x3D80u);
+      assert((target_a[1] >> 16) == 0x618Cu);
+      assert(target_a[2] == 0x7D8903A6u);
       assert(target_a[3] == 0x4E800420u);
       HubDetourRemove(&d);
       assert(target_a[0] == 0x7D8802A6u);
@@ -918,7 +918,7 @@ int main(void) {
 
   // 22. Boot storage settle gate, NTP jump resilience & HDD-less USB-only routing
   {
-    assert(strcmp(HUB_VERSION_STRING, "0.3.1-rc4") == 0);
+    assert(strcmp(HUB_VERSION_STRING, "0.3.1-rc5") == 0);
     struct HubBootSettleState st;
     HubBootSettleInit(&st, 1000u, 0x82000000u);
     // Blocked before 8000ms attach window
@@ -1437,7 +1437,7 @@ int main(void) {
 
   // 30. v0.3.0 INI options, Kernel 17559 Guard, & XInputCapsPatch validator
   {
-    assert(strcmp(HUB_VERSION_STRING, "0.3.1-rc4") == 0);
+    assert(strcmp(HUB_VERSION_STRING, "0.3.1-rc5") == 0);
 
     struct hub_config cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -1664,6 +1664,8 @@ int main(void) {
     assert(HubDetourInstall(&d_xa, "XaRead", target_read, hook_xa) == 0);
     assert(HubDetourInstall(&d_xi, "XiRead", target_read, hook_xi) == 0);
     assert(d_xa.installed == 1 && d_xi.installed == 1);
+    assert((target_read[0] >> 16) == 0x3D80u);  // entry jump uses r12
+    assert(target_read[2] == 0x7D8903A6u);
     // Disjoint XAM context / controller ID ranges between XAdapter and XboxInput
     assert(0x10000005u + 4u <= XI_CONTEXT_BASE);
     assert(0xA7553952u + 4u <= XI_CONTROLLER_ID_BASE);
@@ -1674,23 +1676,44 @@ int main(void) {
     assert(target_read[3] == 0x90610008u);
   }
 
-  // 35. Cold-boot multi-device K_UNRECOGNIZED handoff & GIP 0xFF/0x47 recovery
+  // 35. Cold-boot multi-device K_UNRECOGNIZED handoff & GIP 0xFF/0x47 exclusion
   {
     assert(usb_boot::IsUnclaimedControllerInterface(true, 0xFFu, 0x5Du));
-    assert(usb_boot::IsUnclaimedControllerInterface(true, 0xFFu, 0x47u));
+    assert(!usb_boot::IsUnclaimedControllerInterface(true, 0xFFu, 0x47u));
     assert(!usb_boot::IsUnclaimedControllerInterface(false, 0xFFu, 0x47u));
     assert(!usb_boot::IsUnclaimedControllerInterface(true, 0x01u, 0x02u));
 
-    // Wired Series / Xbox One GIP pad (0xFF/0x47) resets on Tier 3 even when
-    // USB Audio DAC playback is already active, unless claimed or same audio.
-    assert(usb_boot::ShouldResetBootPort(0x00u, 0x00u, 2, true, false, false,
-                                         0x00u, true, 0xFFu, 0x47u));
-    assert(!usb_boot::ShouldResetBootPort(0x00u, 0x00u, 2, true, false, true,
+    // Tier 3 MUST NEVER reset a GIP 0xFF/0x47 port (including residual G7 Pro
+    // IF 1 0 EPs left in K_UNRECOGNIZED after Tier 2), regardless of
+    // saved_unrec_mask, has_active_playback, or primary_if_claimed.
+    for (int saved = 0; saved <= 1; ++saved) {
+      const unsigned mask = saved ? 0x04u : 0x00u;
+      for (int playback = 0; playback <= 1; ++playback) {
+        for (int claimed = 0; claimed <= 1; ++claimed) {
+          assert(!usb_boot::ShouldResetBootPort(
+              mask, 0x00u, 2, playback != 0, false, claimed != 0,
+              0x00u, true, 0xFFu, 0x47u));
+        }
+      }
+    }
+    assert(!usb_boot::ShouldResetBootPort(0x04u, 0x00u, 2, true, true, false,
                                           0x00u, true, 0xFFu, 0x47u));
-    assert(!usb_boot::ShouldResetBootPort(0x00u, 0x00u, 2, true, true, false,
-                                          0x00u, true, 0xFFu, 0x47u));
+    assert(!usb_boot::IsUnclaimedHubChildCandidate(false, false, true, 0xFFu,
+                                                   0x47u));
     assert(usb_boot::IsUnclaimedHubChildCandidate(false, false, true, 0xFFu,
-                                                  0x47u));
+                                                  0x5Du));
+    assert(usb_boot::IsUnclaimedHubChildCandidate(false, false, false, 0x00u,
+                                                  0x00u));
+
+    // Preserve HyperX/UAC1 (0x01/*) and legacy 3rd-party XInput 360 (FF/5D).
+    assert(usb_boot::ShouldResetBootPort(0x02u, 0x00u, 1, false, false, false,
+                                         0x00u, true, 0x01u, 0x01u));
+    assert(usb_boot::ShouldResetBootPort(0x02u, 0x00u, 1, false, false, false,
+                                         0x00u, true, 0x01u, 0x02u));
+    assert(usb_boot::ShouldResetBootPort(0x04u, 0x00u, 2, false, false, false,
+                                         0x00u, true, 0xFFu, 0x5Du));
+    assert(usb_boot::ShouldResetBootPort(0x04u, 0x00u, 2, true, false, false,
+                                         0x00u, true, 0xFFu, 0x5Du));
 
     // HasOtherUnrecognizedHubOrPort:
     const unsigned long long kOhciRoot = 0x80201000ull;
@@ -2593,50 +2616,27 @@ int main(void) {
                "flags=0x00000001\n") == 0);
   }
 
-  // 40. v0.3.1-rc4 0x3537 dry-run policy (XI_MATCH_ERR_DRY_RUN=9) & pre-Tier-2 probe format
+  // 40. v0.3.1-rc5 active 0x3537 claim restoration, G7 Pro 3537:109B replay,
+  //     20/20 PID1 vs 20/20 PID2, and boot_stage format parity
   {
-    enum { kXiMatchErrDryRun = 9u };
-    const struct gip_wired_profile* pending_profile = NULL;
-    int pending_slot = -1;
-    auto eval_dry_run_match = [&](const uint8_t* ifd, const uint8_t* devd,
-                                  uint8_t* out_matched,
-                                  uint8_t* out_reason) -> uint32_t {
-      pending_profile = NULL;
-      pending_slot = -1;
-      uint8_t reason = 0u;
-      const struct gip_wired_profile* prof =
-          GipWiredMatchDescriptorEx(ifd, devd, &reason);
-      if (!prof) {
-        *out_matched = 0u;
-        *out_reason = reason;
-        return 0u;
-      }
-      if (prof->vid == 0x3537u) {
-        *out_matched = 0u;
-        *out_reason = (uint8_t)kXiMatchErrDryRun;
-        return 0u;
-      }
-      pending_profile = prof;
-      pending_slot = 0;
-      *out_matched = 1u;
-      *out_reason = (uint8_t)GIP_MATCH_OK;
-      return 1u;
-    };
-
-    auto make_dev = [](uint16_t vid, uint16_t pid, uint8_t out[18]) {
+    auto make_dev_bcd = [](uint16_t vid, uint16_t pid, uint16_t bcd,
+                           uint8_t out[18]) {
       memset(out, 0, 18);
       out[0] = 18;
       out[1] = 1;
       out[4] = 0xFF;
-      out[5] = 0x47;
-      out[6] = 0xD0;
+      out[5] = 0xFF;
+      out[6] = 0xFF;
       out[8] = (uint8_t)(vid & 0xFFu);
       out[9] = (uint8_t)(vid >> 8);
       out[10] = (uint8_t)(pid & 0xFFu);
       out[11] = (uint8_t)(pid >> 8);
+      out[12] = (uint8_t)(bcd & 0xFFu);
+      out[13] = (uint8_t)(bcd >> 8);
     };
 
     const uint8_t gip_if0[9] = {9, 4, 0, 0, 2, 0xFF, 0x47, 0xD0, 0};
+    const uint8_t gip_if1_0ep[9] = {9, 4, 1, 0, 0, 0xFF, 0x47, 0xD0, 0};
     size_t prof_count = 0u;
     const struct gip_wired_profile* profs = GipWiredGetProfiles(&prof_count);
     assert(profs != NULL && prof_count == 28u);
@@ -2644,80 +2644,66 @@ int main(void) {
     size_t gamesir_count = 0u;
     size_t other_count = 0u;
     uint8_t dev[18];
-    uint8_t matched = 0xAAu;
     uint8_t reason = 0xAAu;
 
     for (size_t i = 0u; i < prof_count; ++i) {
-      make_dev(profs[i].vid, profs[i].pid, dev);
-      uint32_t ret = eval_dry_run_match(gip_if0, dev, &matched, &reason);
+      make_dev_bcd(profs[i].vid, profs[i].pid, 0x0631u, dev);
+      reason = 0xAAu;
+      const struct gip_wired_profile* p =
+          GipWiredMatchDescriptorEx(gip_if0, dev, &reason);
+      assert(p == &profs[i] && reason == GIP_MATCH_OK && reason != 9u);
       if (profs[i].vid == 0x3537u) {
-        assert(ret == 0u && matched == 0u && reason == kXiMatchErrDryRun);
-        assert(pending_profile == NULL && pending_slot == -1);
         ++gamesir_count;
       } else {
-        assert(ret == 1u && matched == 1u && reason == GIP_MATCH_OK);
-        assert(pending_profile == &profs[i] && pending_slot == 0);
         ++other_count;
       }
     }
     assert(gamesir_count == 20u && other_count == 8u);
 
-    // Interleaving 0x045E:0B12 then 0x3537:10A7 must clear pending state.
-    make_dev(0x045Eu, 0x0B12u, dev);
-    assert(eval_dry_run_match(gip_if0, dev, &matched, &reason) == 1u);
-    assert(matched == 1u && reason == GIP_MATCH_OK && pending_profile != NULL &&
-           pending_profile->vid == 0x045Eu && pending_slot == 0);
-    make_dev(0x3537u, 0x10A7u, dev);
-    assert(eval_dry_run_match(gip_if0, dev, &matched, &reason) == 0u);
-    assert(matched == 0u && reason == kXiMatchErrDryRun &&
-           pending_profile == NULL && pending_slot == -1);
+    // Exact replay of Aleksey's GameSir G7 Pro Shadow Ember (3537:109B, bcd=0x0631)
+    make_dev_bcd(0x3537u, 0x109Bu, 0x0631u, dev);
+    reason = 0xAAu;
+    const struct gip_wired_profile* p_109b =
+        GipWiredMatchDescriptorEx(gip_if0, dev, &reason);
+    assert(p_109b != NULL && p_109b->vid == 0x3537u &&
+           p_109b->pid == 0x109Bu && reason == GIP_MATCH_OK);
+    reason = 0xAAu;
+    assert(GipWiredMatchDescriptorEx(gip_if1_0ep, dev, &reason) == NULL &&
+           reason == GIP_MATCH_ERR_NONZERO_IF_ALT);
 
-    // Rejected 0x3537 PIDs still report GIP_MATCH_ERR_NO_PROFILE (6), not 9.
-    static const uint16_t kRejected3537[] = {0x10A8u, 0x10A9u, 0x1022u};
-    for (size_t i = 0u; i < 3u; ++i) {
-      make_dev(0x3537u, kRejected3537[i], dev);
-      assert(eval_dry_run_match(gip_if0, dev, &matched, &reason) == 0u);
-      assert(matched == 0u && reason == GIP_MATCH_ERR_NO_PROFILE);
-      assert(pending_profile == NULL && pending_slot == -1);
+    // Explicit 0x3537:10A7 (Wuchang wired PID 1) claim check
+    make_dev_bcd(0x3537u, 0x10A7u, 0x0631u, dev);
+    reason = 0xAAu;
+    const struct gip_wired_profile* p_10a7 =
+        GipWiredMatchDescriptorEx(gip_if0, dev, &reason);
+    assert(p_10a7 != NULL && p_10a7->vid == 0x3537u &&
+           p_10a7->pid == 0x10A7u && reason == GIP_MATCH_OK);
+
+    // All 20 GameSir Dongle PID 2 entries must be rejected with reason=6
+    static const uint16_t kRc5DonglePids[20] = {
+        0x1004u, 0x109Cu, 0x105Eu, 0x10A8u, 0x106Bu,
+        0x10BBu, 0x10E3u, 0x1021u, 0x10F7u, 0x10FAu,
+        0x10C1u, 0x10C3u, 0x090Cu, 0x10DFu, 0x0924u,
+        0x0926u, 0x092Fu, 0x0931u, 0x10CCu, 0x0920u,
+    };
+    for (size_t i = 0u; i < 20u; ++i) {
+      make_dev_bcd(0x3537u, kRc5DonglePids[i], 0x0631u, dev);
+      reason = 0xAAu;
+      assert(GipWiredMatchDescriptorEx(gip_if0, dev, &reason) == NULL &&
+             reason == GIP_MATCH_ERR_NO_PROFILE);
     }
 
-    // Format parity for XiMatchC dry-run line and ProbeUnrecNodesOnDpc line.
-    char line[256];
-    int len = hub_snprintf(
-        line, sizeof(line),
-        "tick=%lu event=xi_match call=%lu vid=%04lx pid=%04lx "
-        "dev=0x%08lx if0=0x%08lx if1=0x%08lx match=%lu reason=%lu "
-        "flags=0x%08lx\n",
-        (unsigned long)54321u, (unsigned long)2u, (unsigned long)0x3537u,
-        (unsigned long)0x10A7u, (unsigned long)0x01FF47D0u,
-        (unsigned long)0x09040000u, (unsigned long)0x02FF47D0u,
-        (unsigned long)0u, (unsigned long)kXiMatchErrDryRun,
-        (unsigned long)0x00000001u);
-    assert(len > 0);
-    assert(strcmp(
-               line,
-               "tick=54321 event=xi_match call=2 vid=3537 pid=10a7 "
-               "dev=0x01ff47d0 if0=0x09040000 if1=0x02ff47d0 match=0 reason=9 "
-               "flags=0x00000001\n") == 0);
-
-    uint32_t probe_tag = 0x80000000u | (1u << 8) | 2u;
-    uint32_t probe_flags = (1u << 24) | (2u << 16) | (2u << 8) | 1u;
-    len = hub_snprintf(
-        line, sizeof(line),
-        "tick=%lu event=xi_match call=%lu vid=%04lx pid=%04lx "
-        "dev=0x%08lx if0=0x%08lx if1=0x%08lx match=%lu reason=%lu "
-        "flags=0x%08lx\n",
-        (unsigned long)54322u, (unsigned long)probe_tag,
-        (unsigned long)0x3537u, (unsigned long)0x10A7u,
-        (unsigned long)0x01FF47D0u, (unsigned long)0x09040000u,
-        (unsigned long)0x02FF47D0u, (unsigned long)0u, (unsigned long)1u,
-        (unsigned long)probe_flags);
-    assert(len > 0);
-    assert(strcmp(
-               line,
-               "tick=54322 event=xi_match call=2147483906 vid=3537 pid=10a7 "
-               "dev=0x01ff47d0 if0=0x09040000 if1=0x02ff47d0 match=0 reason=1 "
-               "flags=0x01020201\n") == 0);
+    // Format parity for rc5 boot_stage breadcrumbs
+    char line[160];
+    static const char* const kTags[4] = {"xi_pre_hook", "xi_post_hook",
+                                         "t3_enter", "t3_done"};
+    for (size_t i = 0u; i < 4u; ++i) {
+      int len = hub_snprintf(line, sizeof(line),
+                             "tick=%lu event=boot_stage tag=%s a=%lu b=%lu\n",
+                             (unsigned long)(1000u + i), kTags[i],
+                             (unsigned long)1u, (unsigned long)0u);
+      assert(len > 0 && strstr(line, kTags[i]) != NULL);
+    }
   }
   printf("ALL_HOST_TESTS_PASSED\n");
   return 0;

@@ -90,3 +90,6 @@ extern "C" void HubDiagnosticsXboxInputMatch(uint32_t call_idx,
                                              uint32_t if_hdr1,
                                              uint32_t match_reason,
                                              uint32_t flags_extra);
+extern "C" void HubDiagnosticsBootStage(const char* tag, uint32_t a,
+                                        uint32_t b);
+extern "C" void HubDiagnosticsFlushNow(void);

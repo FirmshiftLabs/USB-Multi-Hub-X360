@@ -276,7 +276,7 @@ int HubDetourInstall(struct hub_detour* d, const char* name, void* target,
   }
 
   uint32_t branch_code[4];
-  HubWriteFarBranch(branch_code, hook, 0, 0);
+  HubWriteFarBranch(branch_code, hook, 12, 0);
   park_and_patch_target(d->target, branch_code);
 
   g_hook_slots[slot_idx].in_use = 1;

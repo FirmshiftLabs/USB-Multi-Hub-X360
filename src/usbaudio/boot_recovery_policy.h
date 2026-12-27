@@ -13,8 +13,7 @@ inline bool IsNodeClaimedByAnyDriver(bool kernel_has_driver,
 inline bool IsUnclaimedControllerInterface(bool has_if_desc,
                                            unsigned char if_class,
                                            unsigned char if_subclass) {
-  return has_if_desc && if_class == 0xFFu &&
-         (if_subclass == 0x5Du || if_subclass == 0x47u);
+  return has_if_desc && if_class == 0xFFu && if_subclass == 0x5Du;
 }
 
 inline bool HasOtherUnrecognizedHubOrPort(
@@ -37,8 +36,8 @@ inline bool HasOtherUnrecognizedHubOrPort(
 }
 
 // Decides whether an OHCI root-hub port captured in the boot unrecognized
-// port table (or exposing an unclaimed 3rd-party XInput FF/5D or GIP FF/47
-// interface) should be reset after UsbdSecPatch has been applied.
+// port table (or exposing an unclaimed 3rd-party XInput FF/5D interface)
+// should be reset after UsbdSecPatch has been applied.
 inline bool ShouldResetBootPort(unsigned saved_unrec_mask,
                                 unsigned reset_done_mask,
                                 unsigned port,
@@ -56,6 +55,7 @@ inline bool ShouldResetBootPort(unsigned saved_unrec_mask,
   if (primary_if_claimed) return false;
   if (dev_class == 0x08u || dev_class == 0x09u) return false;
   if (has_if_desc && (if_class == 0x08u || if_class == 0x09u)) return false;
+  if (has_if_desc && if_class == 0xFFu && if_subclass == 0x47u) return false;
   const bool is_unclaimed_xinput =
       IsUnclaimedControllerInterface(has_if_desc, if_class, if_subclass);
   const bool is_saved_unrec = (saved_unrec_mask & bit) != 0u;
@@ -90,6 +90,7 @@ inline bool IsUnclaimedHubChildCandidate(bool has_driver,
                                          unsigned char if_class,
                                          unsigned char if_subclass) {
   if (has_driver || same_as_active_audio) return false;
+  if (has_if_desc && if_class == 0xFFu && if_subclass == 0x47u) return false;
   if (!has_if_desc) return true;
   return IsUnclaimedControllerInterface(true, if_class, if_subclass);
 }

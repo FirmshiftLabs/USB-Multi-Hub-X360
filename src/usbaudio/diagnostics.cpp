@@ -854,6 +854,15 @@ void DiagnosticsFlushBootNow(void) {
   FlushPendingUnderLock(false);
 }
 
+extern "C" void HubDiagnosticsBootStage(const char* tag, uint32_t a,
+                                        uint32_t b) {
+  DiagnosticsBootStage(tag, (DWORD)a, (DWORD)b);
+}
+
+extern "C" void HubDiagnosticsFlushNow(void) {
+  DiagnosticsFlushBootNow();
+}
+
 void DiagnosticsTick() {
   if (!g_initialized || !HubIsBootStorageSettled()) return;
   DiagnosticsEnsureLogPathReady();
