@@ -122,6 +122,7 @@ struct xi_slot {
   uint8_t diag_input_logged;
   uint8_t diag_hook_logged;
   uint8_t diag_io_logged;
+  uint8_t boot_sync_done;
 
   volatile uint32_t rx_usb_pkts;
   volatile uint32_t rx_in_errs;
@@ -1249,6 +1250,20 @@ XI_BODY uint32_t XiDriverThreadC(void* context) {
       if (s->open_status[0] < 0 || s->open_status[1] < 0 ||
           s->open_status[2] < 0) {
         continue;
+      }
+
+      if (!s->boot_sync_done) {
+        uint64_t sync_start = now_ms;
+        HubBootUsbLock();
+        HubBootUsbUnlock();
+        s->boot_sync_done = 1u;
+        if (s->gone || !s->node || g_xi_stop || HubIsUnloading()) continue;
+        now_ms = xi_now_ms();
+        s->attach_ms = now_ms;
+        uint32_t waited_ms =
+            (now_ms >= sync_start) ? (uint32_t)(now_ms - sync_start) : 0u;
+        HubDiagnosticsBootStage("xi_sync", (uint32_t)i, waited_ms);
+        HubDiagnosticsFlushNow();
       }
 
       /* 1. Optional SET_INTERFACE(1, 0) quirk (e.g. PowerA Spectra) */
