@@ -918,7 +918,7 @@ int main(void) {
 
   // 22. Boot storage settle gate, NTP jump resilience & HDD-less USB-only routing
   {
-    assert(strcmp(HUB_VERSION_STRING, "0.3.1-rc7") == 0);
+    assert(strcmp(HUB_VERSION_STRING, "0.3.1-rc8") == 0);
     struct HubBootSettleState st;
     HubBootSettleInit(&st, 1000u, 0x82000000u);
     // Blocked before 8000ms attach window
@@ -1437,7 +1437,7 @@ int main(void) {
 
   // 30. v0.3.0 INI options, Kernel 17559 Guard, & XInputCapsPatch validator
   {
-    assert(strcmp(HUB_VERSION_STRING, "0.3.1-rc7") == 0);
+    assert(strcmp(HUB_VERSION_STRING, "0.3.1-rc8") == 0);
 
     struct hub_config cfg;
     memset(&cfg, 0, sizeof(cfg));

@@ -85,6 +85,17 @@ struct xi_rx_entry {
   uint8_t len;
 };
 
+struct xi_xfer {
+  struct usbd_transfer t;
+  volatile uint32_t actual_length;
+  uint32_t guard_pad[4];
+};
+
+typedef char xi_chk_xfer_t_off[offsetof(struct xi_xfer, t) == 0u ? 1 : -1];
+typedef char xi_chk_xfer_act_off[
+    offsetof(struct xi_xfer, actual_length) == 0x1Cu ? 1 : -1];
+typedef char xi_chk_xfer_size[sizeof(struct xi_xfer) == 48u ? 1 : -1];
+
 struct xi_slot {
   /* DMA buffers in their own cache lines (128B aligned on Xenon) */
   uint8_t in_buf[128] __attribute__((aligned(128)));
@@ -96,9 +107,10 @@ struct xi_slot {
   const struct gip_wired_profile* profile;
 
   struct usbd_control_transfer ctrl_xfer;
-  struct usbd_transfer in_xfer;
-  struct usbd_transfer out_xfer;
-  struct usbd_transfer close_xfers[3];
+  uint32_t ctrl_guard_pad[2];
+  struct xi_xfer in_xfer;
+  struct xi_xfer out_xfer;
+  struct xi_xfer close_xfers[3];
   int32_t open_status[3]; /* 0: ctrl, 1: in, 2: out */
   uint32_t close_step;
 
@@ -162,6 +174,16 @@ typedef char xi_chk_out_buf[offsetof(struct xi_slot, out_buf) == 128u ? 1 : -1];
 typedef char xi_chk_ctrl_buf[offsetof(struct xi_slot, ctrl_buf) == 256u ? 1 : -1];
 typedef char xi_chk_node_off[offsetof(struct xi_slot, node) == 384u ? 1 : -1];
 typedef char xi_chk_slot_align[(sizeof(struct xi_slot) % 128u) == 0u ? 1 : -1];
+typedef char xi_chk_in_out_gap[
+    offsetof(struct xi_slot, out_xfer) >=
+            offsetof(struct xi_slot, in_xfer) + 48u
+        ? 1
+        : -1];
+typedef char xi_chk_out_close_gap[
+    offsetof(struct xi_slot, close_xfers) >=
+            offsetof(struct xi_slot, out_xfer) + 48u
+        ? 1
+        : -1];
 
 struct xi_remove_diag {
   volatile uint32_t pending;
@@ -323,9 +345,9 @@ static uint32_t xi_pack_vid_pid(const struct xi_slot* s) {
 
 static uint32_t xi_pack_ep_open(const struct xi_slot* s) {
   uint32_t open_mask = 0u;
-  if (s->open_status[0] >= 0) open_mask |= 0x01u;
-  if (s->open_status[1] >= 0) open_mask |= 0x02u;
-  if (s->open_status[2] >= 0) open_mask |= 0x04u;
+  if (s->open_status[0] >= 0 && s->ctrl_xfer.t.endpoint != 0u) open_mask |= 0x01u;
+  if (s->open_status[1] >= 0 && s->in_xfer.t.endpoint != 0u) open_mask |= 0x02u;
+  if (s->open_status[2] >= 0 && s->out_xfer.t.endpoint != 0u) open_mask |= 0x04u;
   return ((uint32_t)s->ep_in << 16) | ((uint32_t)s->ep_out << 8) | open_mask;
 }
 
@@ -388,15 +410,17 @@ static struct xi_slot* xi_slot_by_user(uint32_t user) {
 
 static void xi_submit_in_on_dpc(struct xi_slot* s) {
   if (!s || !s->node || s->gone || g_xi_stop) return;
+  if (s->in_xfer.t.endpoint == 0u) return;
   memset(s->in_buf, 0, sizeof(s->in_buf));
   xi_dma_flush_invalidate(s->in_buf, sizeof(s->in_buf));
-  s->in_xfer.buffer = s->in_buf;
-  s->in_xfer.length = 64u;
-  s->in_xfer.flags = 1u;
-  s->in_xfer.callback = (void*)XiInDone;
-  s->in_xfer.saved_endpoint = s->in_xfer.endpoint;
+  s->in_xfer.actual_length = 0u;
+  s->in_xfer.t.buffer = s->in_buf;
+  s->in_xfer.t.length = 64u;
+  s->in_xfer.t.flags = 1u;
+  s->in_xfer.t.callback = (void*)XiInDone;
+  s->in_xfer.t.saved_endpoint = s->in_xfer.t.endpoint;
   XI_BARRIER();
-  g_xi_usbd.queue_async_transfer(s->node, &s->in_xfer);
+  g_xi_usbd.queue_async_transfer(s->node, &s->in_xfer.t);
 }
 
 static void xi_drain_calls_on_dpc(void) {
@@ -423,14 +447,20 @@ static void xi_drain_calls_on_dpc(void) {
                 ? &g_xi_slots[c->slot_idx]
                 : NULL;
         if (s && s->node == c->node && !s->gone && !g_xi_stop) {
+          if (s->out_xfer.t.endpoint == 0u) {
+            s->tx_out_errs++;
+            s->out_inflight = 0u;
+            break;
+          }
           xi_dma_flush_invalidate(s->out_buf, sizeof(s->out_buf));
-          s->out_xfer.buffer = s->out_buf;
-          s->out_xfer.length = c->len;
-          s->out_xfer.flags = 1u;
-          s->out_xfer.callback = (void*)XiOutDone;
-          s->out_xfer.saved_endpoint = s->out_xfer.endpoint;
+          s->out_xfer.actual_length = 0u;
+          s->out_xfer.t.buffer = s->out_buf;
+          s->out_xfer.t.length = c->len;
+          s->out_xfer.t.flags = 1u;
+          s->out_xfer.t.callback = (void*)XiOutDone;
+          s->out_xfer.t.saved_endpoint = s->out_xfer.t.endpoint;
           XI_BARRIER();
-          g_xi_usbd.queue_async_transfer(s->node, &s->out_xfer);
+          g_xi_usbd.queue_async_transfer(s->node, &s->out_xfer.t);
         } else if (s) {
           s->out_inflight = 0u;
         }
@@ -442,6 +472,11 @@ static void xi_drain_calls_on_dpc(void) {
                 ? &g_xi_slots[c->slot_idx]
                 : NULL;
         if (s && s->node == c->node && !s->gone && !g_xi_stop) {
+          if (s->ctrl_xfer.t.endpoint == 0u) {
+            s->ctrl_inflight = 0u;
+            s->ctrl_done = 1u;
+            break;
+          }
           s->ctrl_xfer.request_type = 0x01u; /* host-to-dev, standard, if */
           s->ctrl_xfer.request = 0x0Bu;      /* SET_INTERFACE */
           s->ctrl_xfer.value = xi_swap16(0u);
@@ -516,10 +551,11 @@ static struct xi_slot* xi_slot_from_xfer(const struct usbd_transfer* t,
 }
 
 XI_BODY long XiInDoneC(struct usbd_transfer* t, long status) {
-  struct xi_slot* s = xi_slot_from_xfer(t, offsetof(struct xi_slot, in_xfer));
+  struct xi_slot* s = xi_slot_from_xfer(t, offsetof(struct xi_slot, in_xfer.t));
   if (s && !s->gone) {
     s->last_in_status = (uint32_t)status;
-    s->last_raw_in_len = t->length;
+    s->last_raw_in_len =
+        ((t->length & 0xFFu) << 8) | (s->in_xfer.actual_length & 0xFFu);
     if (status >= 0) {
       s->consecutive_in_errs = 0u;
       s->rx_usb_pkts++;
@@ -546,7 +582,7 @@ XI_BODY long XiInDoneC(struct usbd_transfer* t, long status) {
 }
 
 XI_BODY long XiOutDoneC(struct usbd_transfer* t, long status) {
-  struct xi_slot* s = xi_slot_from_xfer(t, offsetof(struct xi_slot, out_xfer));
+  struct xi_slot* s = xi_slot_from_xfer(t, offsetof(struct xi_slot, out_xfer.t));
   if (s) {
     s->last_out_status = (uint32_t)status;
     if (status < 0) {
@@ -717,18 +753,18 @@ XI_BODY void XiAddDeviceC(void* node) {
 
   s->open_status[0] = g_xi_usbd.open_default_endpoint(node, &s->ctrl_xfer);
   s->open_status[1] = g_xi_usbd.open_endpoint(
-      node, USBD_TYPE_INTERRUPT, s->ep_in, 64, 4, &s->in_xfer);
+      node, USBD_TYPE_INTERRUPT, s->ep_in, 64, 4, &s->in_xfer.t);
   s->open_status[2] = g_xi_usbd.open_endpoint(
-      node, USBD_TYPE_INTERRUPT, s->ep_out, 64, 4, &s->out_xfer);
+      node, USBD_TYPE_INTERRUPT, s->ep_out, 64, 4, &s->out_xfer.t);
 
   /* If both preferred endpoints failed, try the alternate GIP pair once. */
   if (s->open_status[1] < 0 && s->open_status[2] < 0) {
     uint8_t alt_in = (s->ep_in == 0x82u) ? 0x81u : 0x82u;
     uint8_t alt_out = (s->ep_out == 0x02u) ? 0x01u : 0x02u;
     int32_t st_in = g_xi_usbd.open_endpoint(
-        node, USBD_TYPE_INTERRUPT, alt_in, 64, 4, &s->in_xfer);
+        node, USBD_TYPE_INTERRUPT, alt_in, 64, 4, &s->in_xfer.t);
     int32_t st_out = g_xi_usbd.open_endpoint(
-        node, USBD_TYPE_INTERRUPT, alt_out, 64, 4, &s->out_xfer);
+        node, USBD_TYPE_INTERRUPT, alt_out, 64, 4, &s->out_xfer.t);
     if (st_in >= 0 || st_out >= 0) {
       s->ep_in = alt_in;
       s->ep_out = alt_out;
@@ -737,7 +773,9 @@ XI_BODY void XiAddDeviceC(void* node) {
     }
   }
 
-  if (s->open_status[0] < 0 || s->open_status[1] < 0 || s->open_status[2] < 0) {
+  if (s->open_status[0] < 0 || s->open_status[1] < 0 || s->open_status[2] < 0 ||
+      s->ctrl_xfer.t.endpoint == 0u || s->in_xfer.t.endpoint == 0u ||
+      s->out_xfer.t.endpoint == 0u) {
     s->gone = 1u;
   }
 
@@ -756,19 +794,19 @@ static void xi_close_next(struct xi_slot* s) {
     uint32_t step = s->close_step++;
     if (step < 2u) {
       int which = (step == 0u) ? 2 : 1; /* close OUT, then IN */
-      if (s->open_status[which] < 0) continue;
-      struct usbd_transfer* x = (which == 2) ? &s->out_xfer : &s->in_xfer;
-      struct usbd_transfer* c = &s->close_xfers[step];
-      memset(c, 0, sizeof(*c));
+      struct usbd_transfer* x = (which == 2) ? &s->out_xfer.t : &s->in_xfer.t;
+      if (s->open_status[which] < 0 || x->endpoint == 0u) continue;
+      memset(&s->close_xfers[step], 0, sizeof(s->close_xfers[step]));
+      struct usbd_transfer* c = &s->close_xfers[step].t;
       c->saved_endpoint = x->endpoint;
       c->callback = (void*)XiCloseDone;
       g_xi_usbd.queue_close_endpoint(node, c);
       return;
     }
     if (step == 2u) {
-      if (s->open_status[0] < 0) continue;
-      struct usbd_transfer* c = &s->close_xfers[step];
-      memset(c, 0, sizeof(*c));
+      if (s->open_status[0] < 0 || s->ctrl_xfer.t.endpoint == 0u) continue;
+      memset(&s->close_xfers[step], 0, sizeof(s->close_xfers[step]));
+      struct usbd_transfer* c = &s->close_xfers[step].t;
       c->saved_endpoint = s->ctrl_xfer.t.endpoint;
       c->callback = (void*)XiCloseDone;
       g_xi_usbd.queue_close_default_endpoint(node, c);
@@ -788,7 +826,7 @@ XI_BODY long XiCloseDoneC(struct usbd_transfer* t, long status) {
     struct xi_slot* s = &g_xi_slots[i];
     if (!s->removing) continue;
     for (int k = 0; k < 3; ++k) {
-      if (t == &s->close_xfers[k]) {
+      if (t == &s->close_xfers[k].t) {
         xi_close_next(s);
         return 0;
       }
@@ -1238,7 +1276,9 @@ XI_BODY uint32_t XiDriverThreadC(void* context) {
       if (!s->diag_attach_logged) {
         s->diag_attach_logged = 1u;
         uint32_t st = (s->open_status[0] < 0 || s->open_status[1] < 0 ||
-                       s->open_status[2] < 0)
+                       s->open_status[2] < 0 || s->ctrl_xfer.t.endpoint == 0u ||
+                       s->in_xfer.t.endpoint == 0u ||
+                       s->out_xfer.t.endpoint == 0u)
                           ? 2u
                           : 1u;
         xi_log_slot_event(st, i, s);
@@ -1248,7 +1288,8 @@ XI_BODY uint32_t XiDriverThreadC(void* context) {
       any_active = 1;
 
       if (s->open_status[0] < 0 || s->open_status[1] < 0 ||
-          s->open_status[2] < 0) {
+          s->open_status[2] < 0 || s->ctrl_xfer.t.endpoint == 0u ||
+          s->in_xfer.t.endpoint == 0u || s->out_xfer.t.endpoint == 0u) {
         continue;
       }
 
