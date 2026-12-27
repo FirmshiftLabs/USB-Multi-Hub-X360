@@ -22,6 +22,7 @@ extern "C" {
 #define GIP_QUIRK_DISABLE_AUDIO_INTERFACE (1u << 3)
 #define GIP_QUIRK_RUMBLE_SETUP            (1u << 4)
 #define GIP_QUIRK_POWERA_RUMBLE_KICK      (1u << 5)
+#define GIP_QUIRK_SERIES_POWER_INIT       (1u << 6)
 
 #define GIP_CMD_ACKNOWLEDGE  0x01u
 #define GIP_CMD_ANNOUNCE     0x02u

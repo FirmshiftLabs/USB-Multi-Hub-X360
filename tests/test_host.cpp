@@ -918,7 +918,7 @@ int main(void) {
 
   // 22. Boot storage settle gate, NTP jump resilience & HDD-less USB-only routing
   {
-    assert(strcmp(HUB_VERSION_STRING, "0.3.1-rc5") == 0);
+    assert(strcmp(HUB_VERSION_STRING, "0.3.1-rc6") == 0);
     struct HubBootSettleState st;
     HubBootSettleInit(&st, 1000u, 0x82000000u);
     // Blocked before 8000ms attach window
@@ -1437,7 +1437,7 @@ int main(void) {
 
   // 30. v0.3.0 INI options, Kernel 17559 Guard, & XInputCapsPatch validator
   {
-    assert(strcmp(HUB_VERSION_STRING, "0.3.1-rc5") == 0);
+    assert(strcmp(HUB_VERSION_STRING, "0.3.1-rc6") == 0);
 
     struct hub_config cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -2335,7 +2335,7 @@ int main(void) {
       assert(p != NULL);
       assert(p->vid == 0x3537u && p->pid == kG7WiredPids[i]);
       assert(p->ep_in == 0x82u && p->ep_out == 0x02u);
-      assert(p->quirks == (GIP_QUIRK_POWER_BEFORE_ANNOUNCE |
+      assert(p->quirks == (GIP_QUIRK_SERIES_POWER_INIT |
                            GIP_QUIRK_LED_AUTH_BEFORE_INPUT));
       // Audio expansion IF 1 and Xbox 360 IF must never match
       assert(GipWiredMatchDescriptor(gip_if1_audio, dev) == NULL);
@@ -2375,8 +2375,7 @@ int main(void) {
     GipWiredSessionInit(&gs, g7p);
 
     uint8_t tx[GIP_OUT_PKT_MAX];
-    assert(GipWiredPopNextTx(&gs.out_q, 1u, tx) == 5u &&
-           tx[0] == GIP_CMD_POWER && tx[4] == 0x00u);
+    assert(GipWiredPopNextTx(&gs.out_q, 1u, tx) == 0u);
 
     uint8_t rx64[64];
     // Real G7 Pro status packet from vm0259_white_baseline_01.pcap: 03 20 0f 04 97 00 00 00
@@ -2435,12 +2434,17 @@ int main(void) {
     assert(GipWiredPopNextTx(&gs.out_q, 4u, tx) == 13u &&
            tx[0] == GIP_CMD_ACKNOWLEDGE && tx[7] == 4u && tx[8] == 1u &&
            tx[11] == 0u && tx[12] == 0u);
+    assert(GipWiredPopNextTx(&gs.out_q, 4u, tx) == 19u &&
+           tx[0] == GIP_CMD_POWER && tx[3] == 0x0Fu && tx[4] == 0x06u &&
+           tx[11] == 0x55u && tx[12] == 0x53u);
     assert(GipWiredPopNextTx(&gs.out_q, 4u, tx) == 5u && tx[0] == GIP_CMD_POWER);
     assert(GipWiredPopNextTx(&gs.out_q, 4u, tx) == 7u && tx[0] == GIP_CMD_LED);
     // Auth shortcut packet for G7 Pro RAM 0x2578..0x25A6
     assert(GipWiredPopNextTx(&gs.out_q, 4u, tx) == 6u &&
            tx[0] == GIP_CMD_AUTHENTICATE && tx[1] == GIP_OPT_INTERNAL &&
            tx[3] == 0x02u && tx[4] == 0x01u && tx[5] == 0x00u);
+    assert(GipWiredPopNextTx(&gs.out_q, 4u, tx) == 13u &&
+           tx[0] == GIP_CMD_RUMBLE && tx[10] == 0xFFu && tx[12] == 0xEBu);
 
     // GIP_CMD_INPUT in 64B zero-padded buffer: all 14 buttons, triggers, +/- sticks
     memset(rx64, 0, sizeof(rx64));
@@ -2704,6 +2708,210 @@ int main(void) {
                              (unsigned long)1u, (unsigned long)0u);
       assert(len > 0 && strstr(line, kTags[i]) != NULL);
     }
+  }
+
+  // 41. v0.3.1-rc6 exact G7pro.pcapng replay on 3537:109B & OHCI truncation guard
+  {
+    auto pad64 = [](const uint8_t* raw, size_t raw_len, uint8_t out64[64]) {
+      memset(out64, 0, 64u);
+      memcpy(out64, raw, raw_len);
+    };
+
+    const uint8_t gip_if0[9] = {9, 4, 0, 0, 2, 0xFF, 0x47, 0xD0, 0};
+    uint8_t dev[18];
+    memset(dev, 0, sizeof(dev));
+    dev[0] = 18;
+    dev[1] = 1;
+    dev[4] = 0xFF;
+    dev[5] = 0xFF;
+    dev[6] = 0xFF;
+    dev[8] = 0x37;
+    dev[9] = 0x35;
+    dev[10] = 0x9B;
+    dev[11] = 0x10;
+    dev[12] = 0x31;
+    dev[13] = 0x06;
+
+    const struct gip_wired_profile* p_109b =
+        GipWiredMatchDescriptor(gip_if0, dev);
+    assert(p_109b != NULL && p_109b->vid == 0x3537u &&
+           p_109b->pid == 0x109Bu);
+    assert(p_109b->quirks == (GIP_QUIRK_SERIES_POWER_INIT |
+                              GIP_QUIRK_LED_AUTH_BEFORE_INPUT));
+
+    struct gip_wired_session s;
+    GipWiredSessionInit(&s, p_109b);
+
+    uint8_t tx[GIP_OUT_PKT_MAX];
+    // 0 TX packets before #37 ANNOUNCE
+    assert(GipWiredPopNextTx(&s.out_q, 0u, tx) == 0u);
+
+    uint8_t rx64[64];
+
+    // #37 IN (32 B) ANNOUNCE
+    static const uint8_t kPkt37[32] = {
+        0x02, 0x20, 0x01, 0x1c, 0x16, 0x28, 0xf1, 0x26,
+        0x42, 0xe4, 0x00, 0x00, 0x37, 0x35, 0x9b, 0x10,
+        0x01, 0x00, 0x02, 0x00, 0x31, 0x06, 0x02, 0x00,
+        0x02, 0x0e, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00,
+    };
+    pad64(kPkt37, sizeof(kPkt37), rx64);
+    assert(GipWiredSessionProcessRx(&s, rx64, 64u) == 1);
+    static const uint8_t kExpect39[4] = {0x04, 0x20, 0x01, 0x00};
+    assert(GipWiredPopNextTx(&s.out_q, 1u, tx) == sizeof(kExpect39));
+    assert(memcmp(tx, kExpect39, sizeof(kExpect39)) == 0);
+    assert(GipWiredPopNextTx(&s.out_q, 1u, tx) == 0u);
+
+    // #41 IN (64 B) IDENTIFY chunk 1/5
+    static const uint8_t kPkt41[64] = {
+        0x04, 0xf0, 0x01, 0x3a, 0x84, 0x02, 0x10, 0x00,
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x04, 0x01, 0x97, 0x00,
+        0x16, 0x00, 0x1b, 0x00, 0x1c, 0x00, 0x23, 0x00,
+        0x29, 0x00, 0x46, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x02,
+        0x00, 0x00, 0x06, 0x01, 0x02, 0x03, 0x04, 0x06,
+        0x07, 0x05, 0x01, 0x04, 0x05, 0x06, 0x0a, 0x01,
+    };
+    assert(GipWiredSessionProcessRx(&s, kPkt41, 64u) == 1);
+    assert(!s.handshake_ready);
+    static const uint8_t kExpect42[13] = {
+        0x01, 0x20, 0x01, 0x09, 0x00, 0x04, 0x20,
+        0x3a, 0x00, 0x00, 0x00, 0xca, 0x00,
+    };
+    assert(GipWiredPopNextTx(&s.out_q, 2u, tx) == sizeof(kExpect42));
+    assert(memcmp(tx, kExpect42, sizeof(kExpect42)) == 0);
+    assert(GipWiredPopNextTx(&s.out_q, 2u, tx) == 0u);
+
+    // #45 IN (64 B) IDENTIFY chunk 2/5
+    static const uint8_t kPkt45[64] = {
+        0x04, 0xa0, 0x01, 0xba, 0x00, 0x3a, 0x1a, 0x00,
+        0x57, 0x69, 0x6e, 0x64, 0x6f, 0x77, 0x73, 0x2e,
+        0x58, 0x62, 0x6f, 0x78, 0x2e, 0x49, 0x6e, 0x70,
+        0x75, 0x74, 0x2e, 0x47, 0x61, 0x6d, 0x65, 0x70,
+        0x61, 0x64, 0x05, 0x56, 0xff, 0x76, 0x97, 0xfd,
+        0x9b, 0x81, 0x45, 0xad, 0x45, 0xb6, 0x45, 0xbb,
+        0xa5, 0x26, 0xd6, 0x2c, 0x40, 0x2e, 0x08, 0xdf,
+        0x07, 0xe1, 0x45, 0xa5, 0xab, 0xa3, 0x12, 0x7a,
+    };
+    assert(GipWiredSessionProcessRx(&s, kPkt45, 64u) == 1);
+    assert(!s.handshake_ready);
+    assert(GipWiredPopNextTx(&s.out_q, 3u, tx) == 0u);
+
+    // #47 IN (64 B) IDENTIFY chunk 3/5
+    static const uint8_t kPkt47[64] = {
+        0x04, 0xa0, 0x01, 0xba, 0x00, 0x74, 0xf1, 0x97,
+        0xb5, 0xe7, 0x1f, 0xf3, 0xb8, 0x86, 0x73, 0xe9,
+        0x40, 0xa9, 0xf8, 0x2f, 0x21, 0x26, 0x3a, 0xcf,
+        0xb7, 0xfe, 0xd2, 0xdd, 0xec, 0x87, 0xd3, 0x94,
+        0x42, 0xbd, 0x96, 0x1a, 0x71, 0x2e, 0x3d, 0xc7,
+        0x7d, 0x7e, 0xf4, 0x2b, 0x82, 0xe8, 0x89, 0x04,
+        0x4c, 0x81, 0x82, 0x01, 0x87, 0xa7, 0x58, 0x87,
+        0x85, 0x04, 0x17, 0x00, 0x20, 0x20, 0x00, 0x01,
+    };
+    assert(GipWiredSessionProcessRx(&s, kPkt47, 64u) == 1);
+    assert(!s.handshake_ready);
+    assert(GipWiredPopNextTx(&s.out_q, 4u, tx) == 0u);
+
+    // #49 IN (64 B) IDENTIFY chunk 4/5
+    static const uint8_t kPkt49[64] = {
+        0x04, 0xa0, 0x01, 0x3a, 0xae, 0x01, 0x00, 0x10,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x17, 0x00, 0x09, 0x09, 0x00, 0x01, 0x00, 0x08,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x17,
+        0x00, 0x10, 0x3c, 0x00, 0x01, 0x00, 0x10, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    };
+    assert(GipWiredSessionProcessRx(&s, kPkt49, 64u) == 1);
+    assert(!s.handshake_ready);
+    assert(GipWiredPopNextTx(&s.out_q, 5u, tx) == 0u);
+
+    // #51 IN (34 B) IDENTIFY chunk 5/5 (zero-padded to 64 B)
+    static const uint8_t kPkt51[34] = {
+        0x04, 0xb0, 0x01, 0x1c, 0xe8, 0x01, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x17, 0x00, 0x0f, 0x3c, 0x00,
+        0x01, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00,
+    };
+    uint8_t pkt51_64[64];
+    pad64(kPkt51, sizeof(kPkt51), pkt51_64);
+
+    // Negative check: OHCI bytes_remaining truncation (64 - 34 = 30 B) drops #51
+    struct gip_wired_session s_trunc = s;
+    assert(GipWiredSessionProcessRx(&s_trunc, pkt51_64, 30u) == 0);
+    assert(s_trunc.identify_completed == 0u);
+    assert(s_trunc.handshake_ready == 0u);
+    assert(GipWiredPopNextTx(&s_trunc.out_q, 10u, tx) == 0u);
+
+    // Full 64 B zero-padded #51 completes handshake with exact TX sequence
+    assert(GipWiredSessionProcessRx(&s, pkt51_64, 64u) == 1);
+    assert(s.identify_completed == 1u);
+    assert(s.handshake_ready == 1u);
+
+    static const uint8_t kExpect52[13] = {
+        0x01, 0x20, 0x01, 0x09, 0x00, 0x04, 0x20,
+        0x04, 0x01, 0x00, 0x00, 0x00, 0x00,
+    };
+    static const uint8_t kExpect57[19] = {
+        0x05, 0x20, 0x02, 0x0f, 0x06, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x55, 0x53, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00,
+    };
+    static const uint8_t kExpect59[5] = {0x05, 0x20, 0x03, 0x01, 0x00};
+    static const uint8_t kExpect61[7] = {
+        0x0a, 0x20, 0x01, 0x03, 0x00, 0x01, 0x14,
+    };
+    static const uint8_t kExpect175[6] = {
+        0x06, 0x20, 0x04, 0x02, 0x01, 0x00,
+    };
+    static const uint8_t kExpect177[13] = {
+        0x09, 0x00, 0x01, 0x09, 0x00, 0x0f, 0x00,
+        0x00, 0x00, 0x00, 0xff, 0x00, 0xeb,
+    };
+    assert(GipWiredPopNextTx(&s.out_q, 10u, tx) == sizeof(kExpect52));
+    assert(memcmp(tx, kExpect52, sizeof(kExpect52)) == 0);
+    assert(GipWiredPopNextTx(&s.out_q, 10u, tx) == sizeof(kExpect57));
+    assert(memcmp(tx, kExpect57, sizeof(kExpect57)) == 0);
+    assert(GipWiredPopNextTx(&s.out_q, 10u, tx) == sizeof(kExpect59));
+    assert(memcmp(tx, kExpect59, sizeof(kExpect59)) == 0);
+    assert(GipWiredPopNextTx(&s.out_q, 10u, tx) == sizeof(kExpect61));
+    assert(memcmp(tx, kExpect61, sizeof(kExpect61)) == 0);
+    assert(GipWiredPopNextTx(&s.out_q, 10u, tx) == sizeof(kExpect175));
+    assert(memcmp(tx, kExpect175, sizeof(kExpect175)) == 0);
+    assert(GipWiredPopNextTx(&s.out_q, 10u, tx) == sizeof(kExpect177));
+    assert(memcmp(tx, kExpect177, sizeof(kExpect177)) == 0);
+    assert(GipWiredPopNextTx(&s.out_q, 10u, tx) == 0u);
+
+    // #55 IN (6 B) trailing empty chunk (no duplicate ACK/handshake)
+    static const uint8_t kPkt55[6] = {0x04, 0xa0, 0x01, 0x00, 0x84, 0x02};
+    pad64(kPkt55, sizeof(kPkt55), rx64);
+    assert(GipWiredSessionProcessRx(&s, rx64, 64u) == 1);
+    assert(GipWiredPopNextTx(&s.out_q, 11u, tx) == 0u);
+
+    // #63 IN (8 B) STATUS connected
+    static const uint8_t kPkt63[8] = {
+        0x03, 0x20, 0x01, 0x04, 0x97, 0x00, 0x00, 0x00,
+    };
+    pad64(kPkt63, sizeof(kPkt63), rx64);
+    assert(GipWiredSessionProcessRx(&s, rx64, 64u) == 1);
+    assert(s.status_connected == 1u);
+
+    // #65 IN (36 B) INPUT
+    static const uint8_t kPkt65[36] = {
+        0x20, 0x00, 0x01, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    };
+    pad64(kPkt65, sizeof(kPkt65), rx64);
+    assert(GipWiredSessionProcessRx(&s, rx64, 64u) == 1);
+    assert(s.handshake_ready == 1u);
+    assert(s.status_connected == 1u);
+    assert(s.input_ready == 1u);
+    assert(s.gamepad.buttons == 0u);
   }
   printf("ALL_HOST_TESTS_PASSED\n");
   return 0;

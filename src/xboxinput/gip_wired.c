@@ -26,64 +26,64 @@ static const struct gip_wired_profile kWiredProfiles[] = {
      "PowerA Spectra Infinity"},
     /* GameSir G7 Pro wired 250Hz Xbox GIP (Native PID 1 only; never claim dongle PID 2). */
     {0x3537u, 0x1003u, 0x82u, 0x02u,
-     GIP_QUIRK_POWER_BEFORE_ANNOUNCE | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
+     GIP_QUIRK_SERIES_POWER_INIT | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
      "GameSir G7 Pro (White)"},
     {0x3537u, 0x109Bu, 0x82u, 0x02u,
-     GIP_QUIRK_POWER_BEFORE_ANNOUNCE | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
+     GIP_QUIRK_SERIES_POWER_INIT | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
      "GameSir G7 Pro (Shadow Ember)"},
     {0x3537u, 0x105Du, 0x82u, 0x02u,
-     GIP_QUIRK_POWER_BEFORE_ANNOUNCE | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
+     GIP_QUIRK_SERIES_POWER_INIT | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
      "GameSir G7 Pro (ZZZ)"},
     {0x3537u, 0x10A7u, 0x82u, 0x02u,
-     GIP_QUIRK_POWER_BEFORE_ANNOUNCE | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
+     GIP_QUIRK_SERIES_POWER_INIT | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
      "GameSir G7 Pro (Wuchang)"},
     {0x3537u, 0x106Au, 0x82u, 0x02u,
-     GIP_QUIRK_POWER_BEFORE_ANNOUNCE | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
+     GIP_QUIRK_SERIES_POWER_INIT | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
      "GameSir G7 Pro (Dragon's Dogma)"},
     {0x3537u, 0x10BAu, 0x82u, 0x02u,
-     GIP_QUIRK_POWER_BEFORE_ANNOUNCE | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
+     GIP_QUIRK_SERIES_POWER_INIT | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
      "GameSir G7 Pro (Amazon)"},
     {0x3537u, 0x10E2u, 0x82u, 0x02u,
-     GIP_QUIRK_POWER_BEFORE_ANNOUNCE | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
+     GIP_QUIRK_SERIES_POWER_INIT | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
      "GameSir G7 Pro (Gradient Silver)"},
     {0x3537u, 0x1019u, 0x82u, 0x02u,
-     GIP_QUIRK_POWER_BEFORE_ANNOUNCE | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
+     GIP_QUIRK_SERIES_POWER_INIT | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
      "GameSir G7 Pro (Gradient Pink)"},
     {0x3537u, 0x10F6u, 0x82u, 0x02u,
-     GIP_QUIRK_POWER_BEFORE_ANNOUNCE | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
+     GIP_QUIRK_SERIES_POWER_INIT | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
      "GameSir G7 Pro (Silver)"},
     {0x3537u, 0x10F9u, 0x82u, 0x02u,
-     GIP_QUIRK_POWER_BEFORE_ANNOUNCE | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
+     GIP_QUIRK_SERIES_POWER_INIT | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
      "GameSir G7 Pro (Blue)"},
     {0x3537u, 0x10BFu, 0x82u, 0x02u,
-     GIP_QUIRK_POWER_BEFORE_ANNOUNCE | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
+     GIP_QUIRK_SERIES_POWER_INIT | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
      "GameSir G7 Pro (Purple)"},
     {0x3537u, 0x10C2u, 0x82u, 0x02u,
-     GIP_QUIRK_POWER_BEFORE_ANNOUNCE | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
+     GIP_QUIRK_SERIES_POWER_INIT | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
      "GameSir G7 Pro (Orange)"},
     {0x3537u, 0x090Bu, 0x82u, 0x02u,
-     GIP_QUIRK_POWER_BEFORE_ANNOUNCE | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
+     GIP_QUIRK_SERIES_POWER_INIT | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
      "GameSir G7 Pro (Gradient Gray)"},
     {0x3537u, 0x10DEu, 0x82u, 0x02u,
-     GIP_QUIRK_POWER_BEFORE_ANNOUNCE | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
+     GIP_QUIRK_SERIES_POWER_INIT | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
      "GameSir G7 Pro (Aimlabs)"},
     {0x3537u, 0x0923u, 0x82u, 0x02u,
-     GIP_QUIRK_POWER_BEFORE_ANNOUNCE | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
+     GIP_QUIRK_SERIES_POWER_INIT | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
      "GameSir G7 Pro (Sunset Boulevard)"},
     {0x3537u, 0x0925u, 0x82u, 0x02u,
-     GIP_QUIRK_POWER_BEFORE_ANNOUNCE | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
+     GIP_QUIRK_SERIES_POWER_INIT | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
      "GameSir G7 Pro (Ocean Breeze)"},
     {0x3537u, 0x092Eu, 0x82u, 0x02u,
-     GIP_QUIRK_POWER_BEFORE_ANNOUNCE | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
+     GIP_QUIRK_SERIES_POWER_INIT | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
      "GameSir G7 Pro (Black Pink)"},
     {0x3537u, 0x0930u, 0x82u, 0x02u,
-     GIP_QUIRK_POWER_BEFORE_ANNOUNCE | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
+     GIP_QUIRK_SERIES_POWER_INIT | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
      "GameSir G7 Pro (Black Red)"},
     {0x3537u, 0x10CBu, 0x82u, 0x02u,
-     GIP_QUIRK_POWER_BEFORE_ANNOUNCE | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
+     GIP_QUIRK_SERIES_POWER_INIT | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
      "GameSir G7 Pro (Mecha Break)"},
     {0x3537u, 0x091Fu, 0x82u, 0x02u,
-     GIP_QUIRK_POWER_BEFORE_ANNOUNCE | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
+     GIP_QUIRK_SERIES_POWER_INIT | GIP_QUIRK_LED_AUTH_BEFORE_INPUT,
      "GameSir G7 Pro (RuLong)"},
 };
 
@@ -142,6 +142,29 @@ static uint8_t next_seq(uint8_t* counter) {
     v = (*counter)++;
   }
   return v;
+}
+
+static void queue_series_power_init(struct gip_wired_session* s) {
+  uint8_t pkt[19] = {GIP_CMD_POWER,
+                     GIP_OPT_INTERNAL,
+                     next_seq(&s->seq_sys),
+                     0x0Fu,
+                     0x06u,
+                     0x00u,
+                     0x00u,
+                     0x00u,
+                     0x00u,
+                     0x00u,
+                     0x00u,
+                     0x55u,
+                     0x53u,
+                     0x00u,
+                     0x00u,
+                     0x00u,
+                     0x00u,
+                     0x00u,
+                     0x00u};
+  GipWiredQueueProto(&s->out_q, pkt, (uint8_t)sizeof(pkt));
 }
 
 static void queue_power_on(struct gip_wired_session* s) {
@@ -295,17 +318,27 @@ static size_t decode_varint(const uint8_t* p, size_t avail, uint32_t* out_val) {
 
 static void complete_identify_handshake(struct gip_wired_session* s) {
   uint32_t quirks = s->profile ? s->profile->quirks : GIP_QUIRK_NONE;
-  queue_power_on(s);
-  queue_led_on(s);
-  if (quirks & GIP_QUIRK_LED_AUTH_BEFORE_INPUT) {
-    queue_auth_ok(s);
-  }
-  if (quirks & GIP_QUIRK_RUMBLE_SETUP) {
-    queue_rumble_pkt(s, 0u, 0u, 0u, 0u, 0xFFu, 0xFFu, 0x00u);
-  }
-  if (quirks & GIP_QUIRK_POWERA_RUMBLE_KICK) {
-    queue_rumble_pkt(s, 4u, 4u, 4u, 4u, 0x05u, 0x01u, 0x00u);
+  if (quirks & GIP_QUIRK_SERIES_POWER_INIT) {
+    queue_series_power_init(s);
+    queue_power_on(s);
+    queue_led_on(s);
+    if (quirks & GIP_QUIRK_LED_AUTH_BEFORE_INPUT) {
+      queue_auth_ok(s);
+    }
     queue_rumble_pkt(s, 0u, 0u, 0u, 0u, 0xFFu, 0xEBu, 0x00u);
+  } else {
+    queue_power_on(s);
+    queue_led_on(s);
+    if (quirks & GIP_QUIRK_LED_AUTH_BEFORE_INPUT) {
+      queue_auth_ok(s);
+    }
+    if (quirks & GIP_QUIRK_RUMBLE_SETUP) {
+      queue_rumble_pkt(s, 0u, 0u, 0u, 0u, 0xFFu, 0xFFu, 0x00u);
+    }
+    if (quirks & GIP_QUIRK_POWERA_RUMBLE_KICK) {
+      queue_rumble_pkt(s, 4u, 4u, 4u, 4u, 0x05u, 0x01u, 0x00u);
+      queue_rumble_pkt(s, 0u, 0u, 0u, 0u, 0xFFu, 0xEBu, 0x00u);
+    }
   }
   s->identify_completed = 1u;
   s->handshake_ready = 1u;

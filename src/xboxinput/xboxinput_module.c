@@ -58,7 +58,7 @@ extern void HubDiagnosticsFlushNow(void);
 
 #define XI_GUIDE_LONG_PRESS_MS   2000u
 #define XI_GUIDE_DEBOUNCE_MS     700u
-#define XI_FALLBACK_POWER_MS     500u
+#define XI_FALLBACK_POWER_MS     1000u
 #define XI_RESCAN_CTX_SIZE       0x1000u
 #define XI_RESCAN_EVENT_OFF      0x1Cu
 
@@ -121,12 +121,17 @@ struct xi_slot {
   uint8_t diag_bound_logged;
   uint8_t diag_input_logged;
   uint8_t diag_hook_logged;
+  uint8_t diag_io_logged;
 
   volatile uint32_t rx_usb_pkts;
   volatile uint32_t rx_in_errs;
   volatile uint32_t tx_usb_pkts;
   uint32_t rx_gip_frames;
   uint32_t last_rx_hdr;
+  volatile uint32_t last_raw_in_len;
+  volatile uint32_t tx_out_errs;
+  volatile uint32_t last_in_status;
+  volatile uint32_t last_out_status;
 
   struct xi_rx_entry rx_ring[XI_RX_RING_CAP];
   volatile uint32_t rx_head;
@@ -512,15 +517,16 @@ static struct xi_slot* xi_slot_from_xfer(const struct usbd_transfer* t,
 XI_BODY long XiInDoneC(struct usbd_transfer* t, long status) {
   struct xi_slot* s = xi_slot_from_xfer(t, offsetof(struct xi_slot, in_xfer));
   if (s && !s->gone) {
+    s->last_in_status = (uint32_t)status;
+    s->last_raw_in_len = t->length;
     if (status >= 0) {
       s->consecutive_in_errs = 0u;
       s->rx_usb_pkts++;
       xi_dma_flush_invalidate(s->in_buf, sizeof(s->in_buf));
-      uint32_t rx_len = GipWiredResolveInterruptInLength(t->length, 64u);
-      if (rx_len > 0u && (s->rx_head - s->rx_tail) < XI_RX_RING_CAP) {
+      if ((s->rx_head - s->rx_tail) < XI_RX_RING_CAP) {
         struct xi_rx_entry* e = &s->rx_ring[s->rx_head % XI_RX_RING_CAP];
-        memcpy(e->data, s->in_buf, rx_len);
-        e->len = (uint8_t)rx_len;
+        memcpy(e->data, s->in_buf, 64u);
+        e->len = 64u;
         XI_BARRIER();
         s->rx_head++;
       }
@@ -539,9 +545,12 @@ XI_BODY long XiInDoneC(struct usbd_transfer* t, long status) {
 }
 
 XI_BODY long XiOutDoneC(struct usbd_transfer* t, long status) {
-  (void)status;
   struct xi_slot* s = xi_slot_from_xfer(t, offsetof(struct xi_slot, out_xfer));
   if (s) {
+    s->last_out_status = (uint32_t)status;
+    if (status < 0) {
+      s->tx_out_errs++;
+    }
     XI_BARRIER();
     s->out_inflight = 0u;
   }
@@ -1211,10 +1220,13 @@ XI_BODY uint32_t XiDriverThreadC(void* context) {
     for (int i = 0; i < XI_MAX_SLOTS; ++i) {
       struct xi_remove_diag* rd = &g_xi_remove_diag[i];
       if (__atomic_load_n(&rd->pending, __ATOMIC_ACQUIRE)) {
-        HubDiagnosticsXboxInput(6u, (uint32_t)i, rd->vid_pid, rd->ep_open,
-                                rd->rx_pkts, rd->tx_pkts, rd->gip_frames,
-                                rd->state_user, rd->last_rx_hdr, rd->in_errs);
+        struct xi_remove_diag snap = *rd;
         __atomic_store_n(&rd->pending, 0u, __ATOMIC_RELEASE);
+        HubDiagnosticsXboxInput(6u, (uint32_t)i, snap.vid_pid, snap.ep_open,
+                                snap.rx_pkts, snap.tx_pkts, snap.gip_frames,
+                                snap.state_user, snap.last_rx_hdr,
+                                snap.in_errs);
+        HubDiagnosticsFlushNow();
       }
     }
 
@@ -1318,12 +1330,21 @@ XI_BODY uint32_t XiDriverThreadC(void* context) {
       } else if (!s->bind_queued && !s->bound && !s->fallback_power_sent &&
                  (now_ms - s->attach_ms) >= XI_FALLBACK_POWER_MS) {
         /* Fallback power/LED/(optional auth) kick if an already-awake pad skipped ANNOUNCE */
+        static const uint8_t kFallbackSeriesInit[19] = {
+            GIP_CMD_POWER, GIP_OPT_INTERNAL, 0x7Cu, 0x0Fu, 0x06u,
+            0x00u,         0x00u,            0x00u, 0x00u, 0x00u,
+            0x00u,         0x55u,            0x53u, 0x00u, 0x00u,
+            0x00u,         0x00u,            0x00u, 0x00u};
         static const uint8_t kFallbackPwr[5] = {GIP_CMD_POWER, GIP_OPT_INTERNAL,
                                                 0x7Eu, 0x01u, 0x00u};
         static const uint8_t kFallbackLed[7] = {
             GIP_CMD_LED, GIP_OPT_INTERNAL, 0x7Fu, 0x03u, 0x00u, 0x01u, 0x14u};
         static const uint8_t kFallbackAuth[6] = {
             GIP_CMD_AUTHENTICATE, GIP_OPT_INTERNAL, 0x7Du, 0x02u, 0x01u, 0x00u};
+        if (s->profile &&
+            (s->profile->quirks & GIP_QUIRK_SERIES_POWER_INIT)) {
+          GipWiredQueueProto(&s->sess.out_q, kFallbackSeriesInit, 19u);
+        }
         GipWiredQueueProto(&s->sess.out_q, kFallbackPwr, 5u);
         GipWiredQueueProto(&s->sess.out_q, kFallbackLed, 7u);
         if (s->profile &&
@@ -1332,6 +1353,7 @@ XI_BODY uint32_t XiDriverThreadC(void* context) {
         }
         s->fallback_power_sent = 1u;
         xi_log_slot_event(3u, i, s);
+        HubDiagnosticsFlushNow();
       }
 
       /* 5. Push gamepad + Guide state to lockless read hook struct */
@@ -1372,6 +1394,19 @@ XI_BODY uint32_t XiDriverThreadC(void* context) {
             s->out_inflight = 0u;
           }
         }
+      }
+
+      if (!s->diag_io_logged && !s->bound && !s->xpad_active &&
+          (now_ms - s->attach_ms) >= 2500u) {
+        s->diag_io_logged = 1u;
+        HubDiagnosticsBootStage(
+            "xi_io",
+            (s->last_raw_in_len << 16) | (s->tx_out_errs & 0xFFFFu),
+            s->last_in_status);
+        HubDiagnosticsBootStage(
+            "xi_io2", s->last_out_status,
+            ((s->rx_usb_pkts & 0xFFFFu) << 16) | (s->tx_usb_pkts & 0xFFFFu));
+        HubDiagnosticsFlushNow();
       }
     }
 
