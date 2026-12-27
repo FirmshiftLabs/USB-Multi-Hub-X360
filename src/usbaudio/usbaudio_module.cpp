@@ -1201,6 +1201,192 @@ static bool TryResetTier3OhciComposite(DWORD pass, DWORD unrec_entries) {
   return attempted;
 }
 
+struct UnrecNodeSnapEntry {
+  DWORD call_tag;     // 0x80000000u | (controller << 8) | port
+  DWORD vid_pid;      // (vid_le << 16) | pid_le from g_get_device_descriptor
+  DWORD dev_info;     // (dev[1]<<24)|(dev[4]<<16)|(dev[5]<<8)|dev[6]
+  DWORD if_hdr0;      // (ifd[0]<<24)|(ifd[1]<<16)|(ifd[2]<<8)|ifd[3]
+  DWORD if_hdr1;      // (ifd[4]<<24)|(ifd[5]<<16)|(ifd[6]<<8)|ifd[7]
+  DWORD match_reason; // (has_driver << 8) | (is_unrec_port ? 1u : 0u)
+  DWORD flags_extra;  // (controller << 24) | (port << 16) | (hcd_flags << 8) | entry_src
+};
+
+struct UnrecNodeSnap {
+  DWORD count;
+  volatile LONG completed;
+  UnrecNodeSnapEntry entries[8];
+};
+
+static bool IsKernelPtrValid(const void* address, DWORD align_mask) {
+  const uintptr_t v = (uintptr_t)address;
+  return v >= 0x80000000u && v < 0xA0000000u && ((v & align_mask) == 0u);
+}
+
+static UsbDeviceDescriptor* QueryNodeDeviceDescriptorOnDpc(
+    DeviceHandle* node, DWORD controller) {
+  if (!node || controller >= 4u || !g_get_device_descriptor) return 0;
+  if (!IsKernelPtrValid(((BYTE**)kUsbDeviceStateTable)[controller], 3u))
+    return 0;
+  const DWORD node_ctrl = (*((const BYTE*)node + 8)) & 3u;
+  if (!IsKernelPtrValid(((BYTE**)kUsbDeviceStateTable)[node_ctrl], 3u))
+    return 0;
+  UsbDeviceDescriptor* dd = g_get_device_descriptor(node);
+  return IsKernelPtrValid(dd, 0u) ? dd : 0;
+}
+
+static void PackDevDescBytes(const BYTE* db, DWORD* out_vid_pid,
+                             DWORD* out_dev_info) {
+  const DWORD vid = (DWORD)db[8] | ((DWORD)db[9] << 8);
+  const DWORD pid = (DWORD)db[10] | ((DWORD)db[11] << 8);
+  *out_vid_pid = (vid << 16) | pid;
+  *out_dev_info = ((DWORD)db[1] << 24) | ((DWORD)db[4] << 16) |
+                  ((DWORD)db[5] << 8) | (DWORD)db[6];
+}
+
+static void RecordUnrecSnapEntryOnDpc(UnrecNodeSnap* snap,
+                                      DWORD controller,
+                                      DWORD port,
+                                      BYTE hcd_flags,
+                                      const BYTE* hcd,
+                                      const BYTE* pool,
+                                      DeviceHandle* dev,
+                                      bool is_unrec_port,
+                                      BYTE entry_src) {
+  if (!snap || snap->count >= 8u) return;
+  DWORD vid_pid = 0u;
+  DWORD dev_info = 0u;
+  DWORD if_hdr0 = 0u;
+  DWORD if_hdr1 = 0u;
+  DWORD has_driver = 0u;
+
+  if (pool && dev && InNodePool(pool, dev)) {
+    has_driver = IsNodeClaimedByAnyDriver(dev) ? 1u : 0u;
+    UsbDeviceDescriptor* dd = QueryNodeDeviceDescriptorOnDpc(dev, controller);
+    if (dd) {
+      PackDevDescBytes((const BYTE*)dd, &vid_pid, &dev_info);
+    }
+    UsbInterfaceDescriptor* ifd =
+        QueryNodeInterfaceDescriptorOnDpc(dev, controller);
+    if (IsKernelPtrValid(ifd, 0u)) {
+      const BYTE* ib = (const BYTE*)ifd;
+      if_hdr0 = ((DWORD)ib[0] << 24) | ((DWORD)ib[1] << 16) |
+                ((DWORD)ib[2] << 8) | (DWORD)ib[3];
+      if_hdr1 = ((DWORD)ib[4] << 24) | ((DWORD)ib[5] << 16) |
+                ((DWORD)ib[6] << 8) | (DWORD)ib[7];
+    }
+  } else if ((hcd_flags & 2u) != 0u && hcd) {
+    const BYTE* ctx = ((const BYTE* const*)kUsbDeviceStateTable)[controller];
+    if (IsKernelPtrValid(ctx, 3u) && *(const BYTE* const*)ctx == hcd) {
+      PackDevDescBytes(ctx + 0x4Cu, &vid_pid, &dev_info);
+    }
+  }
+
+  UnrecNodeSnapEntry& e = snap->entries[snap->count++];
+  e.call_tag = 0x80000000u | ((controller & 0xFFu) << 8) | (port & 0xFFu);
+  e.vid_pid = vid_pid;
+  e.dev_info = dev_info;
+  e.if_hdr0 = if_hdr0;
+  e.if_hdr1 = if_hdr1;
+  e.match_reason = (has_driver << 8) | (is_unrec_port ? 1u : 0u);
+  e.flags_extra = ((controller & 0xFFu) << 24) | ((port & 0xFFu) << 16) |
+                  ((DWORD)hcd_flags << 8) | (DWORD)entry_src;
+}
+
+static void ProbeUnrecNodesOnDpc(void* context) {
+  UnrecNodeSnap* snap = (UnrecNodeSnap*)context;
+  if (!snap || !g_get_root_hub_device_node || !g_get_port_device_node) return;
+  snap->count = 0u;
+
+  for (DWORD controller = 0u; controller < 4u && snap->count < 8u;
+       ++controller) {
+    BYTE* hcd = ((BYTE**)kUsbHcdTable)[controller];
+    if (!IsKernelPtrValid(hcd, 3u)) continue;
+    DeviceHandle* root = g_get_root_hub_device_node(controller);
+    if (!IsKernelPtrValid(root, 3u)) continue;
+
+    const BYTE hcd_flags = hcd[0x96];
+    const BYTE* raw_pool = *(const BYTE* const*)(hcd + 0x40);
+    const BYTE* pool =
+        (IsKernelPtrValid(raw_pool, 3u) && InNodePool(raw_pool, root))
+            ? raw_pool
+            : 0;
+    const DWORD mask = UnrecognizedPortMaskForHub(root);
+
+    for (DWORD port = 0u; port < 8u && snap->count < 8u; ++port) {
+      const bool in_mask = (mask & (1u << port)) != 0u;
+      if (!in_mask && !pool) continue;
+      DeviceHandle* dev = pool ? g_get_port_device_node(root, port) : 0;
+      if (in_mask) {
+        const BYTE src = pool ? (dev ? 1u : 0x81u) : 0x41u;
+        RecordUnrecSnapEntryOnDpc(snap, controller, port, hcd_flags, hcd, pool,
+                                  dev, true, src);
+      } else if (dev && InNodePool(pool, dev) &&
+                 !IsNodeClaimedByAnyDriver(dev)) {
+        RecordUnrecSnapEntryOnDpc(snap, controller, port, hcd_flags, hcd, pool,
+                                  dev, false, 2u);
+      }
+    }
+
+    if (!pool || snap->count >= 8u) continue;
+
+    const DWORD kUnrecognizedTable = 0x801A7FA0;
+    const DWORD kUnrecognizedCount = 20;
+    DeviceHandle* seen_hubs[8];
+    DWORD seen_count = 0u;
+    for (DWORD pass_src = 0u; pass_src < 2u && snap->count < 8u; ++pass_src) {
+      for (DWORD i = 0u; i < kUnrecognizedCount && snap->count < 8u; ++i) {
+        DeviceHandle* hub =
+            (pass_src == 0u)
+                ? *(DeviceHandle* volatile*)(kUnrecognizedTable + i * 8u)
+                : g_saved_unrec[i].hub;
+        DWORD bits =
+            (pass_src == 0u)
+                ? *(volatile DWORD*)(kUnrecognizedTable + i * 8u + 4u)
+                : g_saved_unrec[i].bits;
+        if (!hub || !bits || hub == root || !InNodePool(pool, hub) ||
+            !IsKernelPtrValid(hub->driver, 3u)) {
+          continue;
+        }
+        bool already_seen = false;
+        for (DWORD s = 0u; s < seen_count; ++s) {
+          if (seen_hubs[s] == hub) {
+            already_seen = true;
+            break;
+          }
+        }
+        if (already_seen) continue;
+        if (seen_count < 8u) seen_hubs[seen_count++] = hub;
+        const DWORD ext_mask = UnrecognizedPortMaskForHub(hub);
+        for (DWORD port = 0u; port < 8u && snap->count < 8u; ++port) {
+          if (!(ext_mask & (1u << port))) continue;
+          DeviceHandle* child = g_get_port_device_node(hub, port);
+          const BYTE src = child ? 3u : 0x83u;
+          RecordUnrecSnapEntryOnDpc(snap, controller, port, hcd_flags, hcd,
+                                    pool, child, true, src);
+        }
+      }
+    }
+  }
+
+  snap->completed = 1;
+}
+
+static void ProbeAndFlushUnrecNodesBeforeTier2() {
+  UnrecNodeSnap snap;
+  memset(&snap, 0, sizeof(snap));
+  if (UsbTransportRunUnattached(ProbeUnrecNodesOnDpc, &snap) < 0 ||
+      !snap.completed || snap.count == 0u) {
+    return;
+  }
+  for (DWORD i = 0u; i < snap.count && i < 8u; ++i) {
+    const UnrecNodeSnapEntry& e = snap.entries[i];
+    HubDiagnosticsXboxInputMatch(e.call_tag, e.vid_pid, e.dev_info,
+                                 e.if_hdr0, e.if_hdr1, e.match_reason,
+                                 e.flags_extra);
+  }
+  DiagnosticsFlushBootNow();
+}
+
 // DashLaunch can load the plugin after the kernel has already rejected the
 // DAC's AudioStreaming interface or an unauthenticated 3rd-party XInput
 // interface. Progress through three boot recovery tiers using saved masks.
@@ -1237,6 +1423,9 @@ static bool ReenumerateBootDevice(DWORD pass) {
 
   if (!g_playback_handle && g_device_gate.available() && !HubIsUnloading()) {
     if (pass == 1u) {
+      if (CountUnrecognizedEntries() > 0u) {
+        ProbeAndFlushUnrecNodesBeforeTier2();
+      }
       DiagnosticsBootStage("t2_enter", CountUnrecognizedEntries(),
                            g_reset_all_unrecognized ? 1u : 0u);
       DiagnosticsFlushBootNow();

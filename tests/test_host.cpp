@@ -918,7 +918,7 @@ int main(void) {
 
   // 22. Boot storage settle gate, NTP jump resilience & HDD-less USB-only routing
   {
-    assert(strcmp(HUB_VERSION_STRING, "0.3.1-rc3") == 0);
+    assert(strcmp(HUB_VERSION_STRING, "0.3.1-rc4") == 0);
     struct HubBootSettleState st;
     HubBootSettleInit(&st, 1000u, 0x82000000u);
     // Blocked before 8000ms attach window
@@ -1437,7 +1437,7 @@ int main(void) {
 
   // 30. v0.3.0 INI options, Kernel 17559 Guard, & XInputCapsPatch validator
   {
-    assert(strcmp(HUB_VERSION_STRING, "0.3.1-rc3") == 0);
+    assert(strcmp(HUB_VERSION_STRING, "0.3.1-rc4") == 0);
 
     struct hub_config cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -2591,6 +2591,133 @@ int main(void) {
                "tick=12345 event=xi_match call=1 vid=3537 pid=10a7 "
                "dev=0x01ff47d0 if0=0x09040000 if1=0x02ff47d0 match=1 reason=0 "
                "flags=0x00000001\n") == 0);
+  }
+
+  // 40. v0.3.1-rc4 0x3537 dry-run policy (XI_MATCH_ERR_DRY_RUN=9) & pre-Tier-2 probe format
+  {
+    enum { kXiMatchErrDryRun = 9u };
+    const struct gip_wired_profile* pending_profile = NULL;
+    int pending_slot = -1;
+    auto eval_dry_run_match = [&](const uint8_t* ifd, const uint8_t* devd,
+                                  uint8_t* out_matched,
+                                  uint8_t* out_reason) -> uint32_t {
+      pending_profile = NULL;
+      pending_slot = -1;
+      uint8_t reason = 0u;
+      const struct gip_wired_profile* prof =
+          GipWiredMatchDescriptorEx(ifd, devd, &reason);
+      if (!prof) {
+        *out_matched = 0u;
+        *out_reason = reason;
+        return 0u;
+      }
+      if (prof->vid == 0x3537u) {
+        *out_matched = 0u;
+        *out_reason = (uint8_t)kXiMatchErrDryRun;
+        return 0u;
+      }
+      pending_profile = prof;
+      pending_slot = 0;
+      *out_matched = 1u;
+      *out_reason = (uint8_t)GIP_MATCH_OK;
+      return 1u;
+    };
+
+    auto make_dev = [](uint16_t vid, uint16_t pid, uint8_t out[18]) {
+      memset(out, 0, 18);
+      out[0] = 18;
+      out[1] = 1;
+      out[4] = 0xFF;
+      out[5] = 0x47;
+      out[6] = 0xD0;
+      out[8] = (uint8_t)(vid & 0xFFu);
+      out[9] = (uint8_t)(vid >> 8);
+      out[10] = (uint8_t)(pid & 0xFFu);
+      out[11] = (uint8_t)(pid >> 8);
+    };
+
+    const uint8_t gip_if0[9] = {9, 4, 0, 0, 2, 0xFF, 0x47, 0xD0, 0};
+    size_t prof_count = 0u;
+    const struct gip_wired_profile* profs = GipWiredGetProfiles(&prof_count);
+    assert(profs != NULL && prof_count == 28u);
+
+    size_t gamesir_count = 0u;
+    size_t other_count = 0u;
+    uint8_t dev[18];
+    uint8_t matched = 0xAAu;
+    uint8_t reason = 0xAAu;
+
+    for (size_t i = 0u; i < prof_count; ++i) {
+      make_dev(profs[i].vid, profs[i].pid, dev);
+      uint32_t ret = eval_dry_run_match(gip_if0, dev, &matched, &reason);
+      if (profs[i].vid == 0x3537u) {
+        assert(ret == 0u && matched == 0u && reason == kXiMatchErrDryRun);
+        assert(pending_profile == NULL && pending_slot == -1);
+        ++gamesir_count;
+      } else {
+        assert(ret == 1u && matched == 1u && reason == GIP_MATCH_OK);
+        assert(pending_profile == &profs[i] && pending_slot == 0);
+        ++other_count;
+      }
+    }
+    assert(gamesir_count == 20u && other_count == 8u);
+
+    // Interleaving 0x045E:0B12 then 0x3537:10A7 must clear pending state.
+    make_dev(0x045Eu, 0x0B12u, dev);
+    assert(eval_dry_run_match(gip_if0, dev, &matched, &reason) == 1u);
+    assert(matched == 1u && reason == GIP_MATCH_OK && pending_profile != NULL &&
+           pending_profile->vid == 0x045Eu && pending_slot == 0);
+    make_dev(0x3537u, 0x10A7u, dev);
+    assert(eval_dry_run_match(gip_if0, dev, &matched, &reason) == 0u);
+    assert(matched == 0u && reason == kXiMatchErrDryRun &&
+           pending_profile == NULL && pending_slot == -1);
+
+    // Rejected 0x3537 PIDs still report GIP_MATCH_ERR_NO_PROFILE (6), not 9.
+    static const uint16_t kRejected3537[] = {0x10A8u, 0x10A9u, 0x1022u};
+    for (size_t i = 0u; i < 3u; ++i) {
+      make_dev(0x3537u, kRejected3537[i], dev);
+      assert(eval_dry_run_match(gip_if0, dev, &matched, &reason) == 0u);
+      assert(matched == 0u && reason == GIP_MATCH_ERR_NO_PROFILE);
+      assert(pending_profile == NULL && pending_slot == -1);
+    }
+
+    // Format parity for XiMatchC dry-run line and ProbeUnrecNodesOnDpc line.
+    char line[256];
+    int len = hub_snprintf(
+        line, sizeof(line),
+        "tick=%lu event=xi_match call=%lu vid=%04lx pid=%04lx "
+        "dev=0x%08lx if0=0x%08lx if1=0x%08lx match=%lu reason=%lu "
+        "flags=0x%08lx\n",
+        (unsigned long)54321u, (unsigned long)2u, (unsigned long)0x3537u,
+        (unsigned long)0x10A7u, (unsigned long)0x01FF47D0u,
+        (unsigned long)0x09040000u, (unsigned long)0x02FF47D0u,
+        (unsigned long)0u, (unsigned long)kXiMatchErrDryRun,
+        (unsigned long)0x00000001u);
+    assert(len > 0);
+    assert(strcmp(
+               line,
+               "tick=54321 event=xi_match call=2 vid=3537 pid=10a7 "
+               "dev=0x01ff47d0 if0=0x09040000 if1=0x02ff47d0 match=0 reason=9 "
+               "flags=0x00000001\n") == 0);
+
+    uint32_t probe_tag = 0x80000000u | (1u << 8) | 2u;
+    uint32_t probe_flags = (1u << 24) | (2u << 16) | (2u << 8) | 1u;
+    len = hub_snprintf(
+        line, sizeof(line),
+        "tick=%lu event=xi_match call=%lu vid=%04lx pid=%04lx "
+        "dev=0x%08lx if0=0x%08lx if1=0x%08lx match=%lu reason=%lu "
+        "flags=0x%08lx\n",
+        (unsigned long)54322u, (unsigned long)probe_tag,
+        (unsigned long)0x3537u, (unsigned long)0x10A7u,
+        (unsigned long)0x01FF47D0u, (unsigned long)0x09040000u,
+        (unsigned long)0x02FF47D0u, (unsigned long)0u, (unsigned long)1u,
+        (unsigned long)probe_flags);
+    assert(len > 0);
+    assert(strcmp(
+               line,
+               "tick=54322 event=xi_match call=2147483906 vid=3537 pid=10a7 "
+               "dev=0x01ff47d0 if0=0x09040000 if1=0x02ff47d0 match=0 reason=1 "
+               "flags=0x01020201\n") == 0);
   }
   printf("ALL_HOST_TESTS_PASSED\n");
   return 0;

@@ -169,6 +169,7 @@ struct xi_remove_diag {
 enum {
   XI_MATCH_ERR_NO_SLOT = 7u,
   XI_MATCH_ERR_STOPPING = 8u,
+  XI_MATCH_ERR_DRY_RUN = 9u,
 };
 
 struct xi_match_diag {
@@ -558,6 +559,7 @@ XI_BODY void XiLinkDpcC(struct kdpc360* dpc, void* context, void* arg1,
   XI_BARRIER();
   head->flink->blink = &g_xi_driver;
   head->flink = &g_xi_driver;
+  XI_BARRIER();
   g_xi_driver_linked = 1u;
 }
 
@@ -644,6 +646,12 @@ XI_BODY uint32_t XiMatchC(const uint8_t* ifdesc, const uint8_t* devdesc,
       GipWiredMatchDescriptorEx(ifdesc, devdesc, &reason);
   if (!prof) {
     xi_record_match_diag(call_idx, ifdesc, devdesc, 0u, (uint32_t)reason,
+                         flags_self);
+    return 0u;
+  }
+
+  if (prof->vid == 0x3537u) {
+    xi_record_match_diag(call_idx, ifdesc, devdesc, 0u, XI_MATCH_ERR_DRY_RUN,
                          flags_self);
     return 0u;
   }
