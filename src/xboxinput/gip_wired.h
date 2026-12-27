@@ -52,6 +52,7 @@ extern "C" {
 #define XI_BTN_THUMB_R    0x0080u
 #define XI_BTN_SHOULDER_L 0x0100u
 #define XI_BTN_SHOULDER_R 0x0200u
+#define XI_BTN_GUIDE      0x0400u
 #define XI_BTN_A          0x1000u
 #define XI_BTN_B          0x2000u
 #define XI_BTN_X          0x4000u
@@ -61,6 +62,9 @@ extern "C" {
 #define GIP_OUT_PKT_MAX          32u
 #define GIP_RUMBLE_MIN_INTERVAL_MS 100u
 #define GIP_RUMBLE_STOP_INTERVAL_MS 20u
+
+#define XI_GUIDE_HOLD_BIT_MS      500u
+#define XI_GUIDE_DEBOUNCE_MS      700u
 
 struct gip_wired_profile {
   uint16_t vid;
@@ -116,6 +120,7 @@ struct gip_wired_session {
   uint8_t init_kick_sent;
   uint8_t guide_pressed;
   uint8_t status_connected;
+  uint8_t post_connect_led_sent;
   struct gip_wired_xinput_state gamepad;
   struct gip_output_queue out_q;
 };
@@ -182,6 +187,17 @@ void GipWiredQueueRumble(struct gip_output_queue* q, uint16_t left_u16,
 // rate-limited / deduplicated rumble). Returns packet length (0 if idle).
 uint8_t GipWiredPopNextTx(struct gip_output_queue* q, uint64_t now_ms,
                           uint8_t out_buf[GIP_OUT_PKT_MAX]);
+
+// Updates Xbox Guide button short-press vs hold state machine.
+// Holding continuously >= XI_GUIDE_HOLD_BIT_MS (500 ms) asserts XI_BTN_GUIDE
+// (0x0400) and suppresses the short-press callback on release.
+// Short press (< 500 ms) sets *out_fire_short_cb = 1 on release (700 ms debounce).
+uint16_t GipWiredUpdateGuideState(uint8_t guide_pressed,
+                                  uint64_t now_ms,
+                                  uint64_t* down_ms,
+                                  uint64_t* last_sent_ms,
+                                  uint8_t* hold_sent,
+                                  uint8_t* out_fire_short_cb);
 
 #ifdef __cplusplus
 }

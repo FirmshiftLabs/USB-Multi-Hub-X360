@@ -918,7 +918,7 @@ int main(void) {
 
   // 22. Boot storage settle gate, NTP jump resilience & HDD-less USB-only routing
   {
-    assert(strcmp(HUB_VERSION_STRING, "0.3.1-rc8") == 0);
+    assert(strcmp(HUB_VERSION_STRING, "0.3.1-rc9") == 0);
     struct HubBootSettleState st;
     HubBootSettleInit(&st, 1000u, 0x82000000u);
     // Blocked before 8000ms attach window
@@ -1437,7 +1437,7 @@ int main(void) {
 
   // 30. v0.3.0 INI options, Kernel 17559 Guard, & XInputCapsPatch validator
   {
-    assert(strcmp(HUB_VERSION_STRING, "0.3.1-rc8") == 0);
+    assert(strcmp(HUB_VERSION_STRING, "0.3.1-rc9") == 0);
 
     struct hub_config cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -2862,10 +2862,10 @@ int main(void) {
     };
     static const uint8_t kExpect59[5] = {0x05, 0x20, 0x03, 0x01, 0x00};
     static const uint8_t kExpect61[7] = {
-        0x0a, 0x20, 0x01, 0x03, 0x00, 0x01, 0x14,
+        0x0a, 0x20, 0x04, 0x03, 0x00, 0x01, 0x14,
     };
     static const uint8_t kExpect175[6] = {
-        0x06, 0x20, 0x04, 0x02, 0x01, 0x00,
+        0x06, 0x20, 0x05, 0x02, 0x01, 0x00,
     };
     static const uint8_t kExpect177[13] = {
         0x09, 0x00, 0x01, 0x09, 0x00, 0x0f, 0x00,
@@ -2891,13 +2891,29 @@ int main(void) {
     assert(GipWiredSessionProcessRx(&s, rx64, 64u) == 1);
     assert(GipWiredPopNextTx(&s.out_q, 11u, tx) == 0u);
 
-    // #63 IN (8 B) STATUS connected
+    // #63 IN (8 B) STATUS connected -> triggers one-shot post-connect LED (seq=0x06)
     static const uint8_t kPkt63[8] = {
         0x03, 0x20, 0x01, 0x04, 0x97, 0x00, 0x00, 0x00,
     };
     pad64(kPkt63, sizeof(kPkt63), rx64);
     assert(GipWiredSessionProcessRx(&s, rx64, 64u) == 1);
     assert(s.status_connected == 1u);
+    assert(s.post_connect_led_sent == 1u);
+    static const uint8_t kExpectPostLed[7] = {
+        0x0a, 0x20, 0x06, 0x03, 0x00, 0x01, 0x14,
+    };
+    assert(GipWiredPopNextTx(&s.out_q, 12u, tx) == sizeof(kExpectPostLed));
+    assert(memcmp(tx, kExpectPostLed, sizeof(kExpectPostLed)) == 0);
+    assert(GipWiredPopNextTx(&s.out_q, 12u, tx) == 0u);
+
+    // Second STATUS connected must NOT enqueue a duplicate LED packet
+    static const uint8_t kPkt63Dup[8] = {
+        0x03, 0x20, 0x02, 0x04, 0x97, 0x00, 0x00, 0x00,
+    };
+    pad64(kPkt63Dup, sizeof(kPkt63Dup), rx64);
+    assert(GipWiredSessionProcessRx(&s, rx64, 64u) == 1);
+    assert(s.status_connected == 1u);
+    assert(GipWiredPopNextTx(&s.out_q, 13u, tx) == 0u);
 
     // #65 IN (36 B) INPUT
     static const uint8_t kPkt65[36] = {
@@ -2912,6 +2928,69 @@ int main(void) {
     assert(s.status_connected == 1u);
     assert(s.input_ready == 1u);
     assert(s.gamepad.buttons == 0u);
+  }
+
+  // 42. v0.3.1-rc9 Guide short-press vs long-hold (0x0400) state machine
+  {
+    assert(XI_BTN_GUIDE == 0x0400u);
+    uint64_t down_ms = 0u;
+    uint64_t last_sent_ms = 0u;
+    uint8_t hold_sent = 0u;
+    uint8_t fire_short = 0xAAu;
+
+    // Short press 120 ms: returns 0 throughout press, fires callback on release
+    assert(GipWiredUpdateGuideState(1u, 1000u, &down_ms, &last_sent_ms,
+                                    &hold_sent, &fire_short) == 0u);
+    assert(fire_short == 0u && hold_sent == 0u && down_ms == 1000u);
+    assert(GipWiredUpdateGuideState(1u, 1060u, &down_ms, &last_sent_ms,
+                                    &hold_sent, &fire_short) == 0u);
+    assert(fire_short == 0u && hold_sent == 0u);
+    assert(GipWiredUpdateGuideState(0u, 1120u, &down_ms, &last_sent_ms,
+                                    &hold_sent, &fire_short) == 0u);
+    assert(fire_short == 1u && hold_sent == 0u && down_ms == 0u &&
+           last_sent_ms == 1120u);
+
+    // Debounce 700 ms: 2nd short press 200 ms later is suppressed
+    assert(GipWiredUpdateGuideState(1u, 1250u, &down_ms, &last_sent_ms,
+                                    &hold_sent, &fire_short) == 0u);
+    assert(fire_short == 0u);
+    assert(GipWiredUpdateGuideState(0u, 1320u, &down_ms, &last_sent_ms,
+                                    &hold_sent, &fire_short) == 0u);
+    assert(fire_short == 0u && down_ms == 0u && last_sent_ms == 1120u);
+
+    // 3rd short press 800 ms after 1st fires cleanly
+    assert(GipWiredUpdateGuideState(1u, 1850u, &down_ms, &last_sent_ms,
+                                    &hold_sent, &fire_short) == 0u);
+    assert(fire_short == 0u);
+    assert(GipWiredUpdateGuideState(0u, 1920u, &down_ms, &last_sent_ms,
+                                    &hold_sent, &fire_short) == 0u);
+    assert(fire_short == 1u && down_ms == 0u && last_sent_ms == 1920u);
+
+    // Long hold 2200 ms: 0 at 0..499 ms, XI_BTN_GUIDE at 500..2200 ms, no cb on release
+    assert(GipWiredUpdateGuideState(1u, 3000u, &down_ms, &last_sent_ms,
+                                    &hold_sent, &fire_short) == 0u);
+    assert(fire_short == 0u && hold_sent == 0u);
+    assert(GipWiredUpdateGuideState(1u, 3250u, &down_ms, &last_sent_ms,
+                                    &hold_sent, &fire_short) == 0u);
+    assert(fire_short == 0u && hold_sent == 0u);
+    assert(GipWiredUpdateGuideState(1u, 3499u, &down_ms, &last_sent_ms,
+                                    &hold_sent, &fire_short) == 0u);
+    assert(fire_short == 0u && hold_sent == 0u);
+    assert(GipWiredUpdateGuideState(1u, 3500u, &down_ms, &last_sent_ms,
+                                    &hold_sent, &fire_short) == XI_BTN_GUIDE);
+    assert(fire_short == 0u && hold_sent == 1u);
+    assert(GipWiredUpdateGuideState(1u, 4000u, &down_ms, &last_sent_ms,
+                                    &hold_sent, &fire_short) == XI_BTN_GUIDE);
+    assert(fire_short == 0u && hold_sent == 1u);
+    assert(GipWiredUpdateGuideState(1u, 5200u, &down_ms, &last_sent_ms,
+                                    &hold_sent, &fire_short) == XI_BTN_GUIDE);
+    assert(fire_short == 0u && hold_sent == 1u);
+    assert(GipWiredUpdateGuideState(0u, 5210u, &down_ms, &last_sent_ms,
+                                    &hold_sent, &fire_short) == 0u);
+    assert(fire_short == 0u && hold_sent == 0u && down_ms == 0u);
+    assert(GipWiredUpdateGuideState(0u, 5250u, &down_ms, &last_sent_ms,
+                                    &hold_sent, &fire_short) == 0u);
+    assert(fire_short == 0u && hold_sent == 0u);
   }
   printf("ALL_HOST_TESTS_PASSED\n");
   return 0;

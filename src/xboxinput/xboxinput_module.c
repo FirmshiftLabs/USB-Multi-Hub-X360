@@ -56,8 +56,6 @@ extern void HubDiagnosticsFlushNow(void);
 #define XI_XAM_QUEUE             16u
 #define XI_MAX_CONSEC_IN_ERRS    4u
 
-#define XI_GUIDE_LONG_PRESS_MS   2000u
-#define XI_GUIDE_DEBOUNCE_MS     700u
 #define XI_FALLBACK_POWER_MS     1000u
 #define XI_RESCAN_CTX_SIZE       0x1000u
 #define XI_RESCAN_EVENT_OFF      0x1Cu
@@ -163,6 +161,7 @@ struct xi_slot {
   struct xi_xinput_gamepad xstate;
   uint64_t guide_down_ms;
   uint64_t guide_sent_ms;
+  uint8_t guide_hold_sent;
 
   volatile uint32_t rumble_pending;
   volatile uint16_t rumble_left_u16;
@@ -449,6 +448,7 @@ static void xi_drain_calls_on_dpc(void) {
         if (s && s->node == c->node && !s->gone && !g_xi_stop) {
           if (s->out_xfer.t.endpoint == 0u) {
             s->tx_out_errs++;
+            XI_BARRIER();
             s->out_inflight = 0u;
             break;
           }
@@ -1164,8 +1164,12 @@ static void xi_try_boot_unrec_rescan(void) {
 
 static void xi_update_slot_gamepad(int slot_idx, struct xi_slot* s,
                                    uint64_t now_ms) {
+  uint8_t fire_short = 0u;
+  uint16_t guide_btn = GipWiredUpdateGuideState(
+      s->sess.guide_pressed, now_ms, &s->guide_down_ms, &s->guide_sent_ms,
+      &s->guide_hold_sent, &fire_short);
   struct xi_xinput_gamepad next_state;
-  next_state.buttons = s->sess.gamepad.buttons;
+  next_state.buttons = (uint16_t)(s->sess.gamepad.buttons | guide_btn);
   next_state.trigger_left = s->sess.gamepad.trigger_left;
   next_state.trigger_right = s->sess.gamepad.trigger_right;
   next_state.stick_lx = s->sess.gamepad.stick_lx;
@@ -1175,16 +1179,8 @@ static void xi_update_slot_gamepad(int slot_idx, struct xi_slot* s,
   s->xstate = next_state;
   XI_BARRIER();
 
-  if (s->sess.guide_pressed) {
-    if (s->guide_down_ms == 0u) s->guide_down_ms = now_ms ? now_ms : 1u;
-  } else if (s->guide_down_ms != 0u) {
-    uint64_t held = now_ms - s->guide_down_ms;
-    s->guide_down_ms = 0u;
-    if (held < XI_GUIDE_LONG_PRESS_MS && g_xi_guide_cb &&
-        (now_ms - s->guide_sent_ms) >= XI_GUIDE_DEBOUNCE_MS) {
-      s->guide_sent_ms = now_ms ? now_ms : 1u;
-      xi_xam_request(XI_REQ_GUIDE, slot_idx);
-    }
+  if (fire_short && g_xi_guide_cb) {
+    xi_xam_request(XI_REQ_GUIDE, slot_idx);
   }
 }
 

@@ -174,7 +174,7 @@ static void queue_power_on(struct gip_wired_session* s) {
 }
 
 static void queue_led_on(struct gip_wired_session* s) {
-  uint8_t pkt[7] = {GIP_CMD_LED, GIP_OPT_INTERNAL, next_seq(&s->seq_led),
+  uint8_t pkt[7] = {GIP_CMD_LED, GIP_OPT_INTERNAL, next_seq(&s->seq_sys),
                     0x03u, 0x00u, 0x01u, 0x14u};
   GipWiredQueueProto(&s->out_q, pkt, (uint8_t)sizeof(pkt));
 }
@@ -416,6 +416,11 @@ int GipWiredSessionProcessRx(struct gip_wired_session* s, const uint8_t* buf,
     } else if (cmd == GIP_CMD_STATUS) {
       if (payload_len >= 1u) {
         s->status_connected = (payload[0] & 0x80u) ? 1u : 0u;
+        if (s->status_connected && s->identify_completed &&
+            !s->post_connect_led_sent) {
+          s->post_connect_led_sent = 1u;
+          queue_led_on(s);
+        }
       }
     } else if (cmd == GIP_CMD_IDENTIFY) {
       if ((!is_chunk || remaining == 0u) && !s->identify_completed) {
@@ -514,4 +519,44 @@ uint8_t GipWiredPopNextTx(struct gip_output_queue* q, uint64_t now_ms,
   out_buf[11] = 0x00u;
   out_buf[12] = 0xEBu;
   return 13u;
+}
+
+uint16_t GipWiredUpdateGuideState(uint8_t guide_pressed,
+                                  uint64_t now_ms,
+                                  uint64_t* down_ms,
+                                  uint64_t* last_sent_ms,
+                                  uint8_t* hold_sent,
+                                  uint8_t* out_fire_short_cb) {
+  if (out_fire_short_cb) *out_fire_short_cb = 0u;
+  if (!down_ms || !last_sent_ms || !hold_sent) return 0u;
+
+  if (guide_pressed != 0u) {
+    if (*down_ms == 0u) {
+      *down_ms = now_ms ? now_ms : 1u;
+      *hold_sent = 0u;
+    }
+    uint64_t held = (now_ms >= *down_ms) ? (now_ms - *down_ms) : 0u;
+    if (*hold_sent || held >= (uint64_t)XI_GUIDE_HOLD_BIT_MS) {
+      *hold_sent = 1u;
+      return XI_BTN_GUIDE;
+    }
+    return 0u;
+  }
+
+  if (*down_ms != 0u) {
+    uint64_t held = (now_ms >= *down_ms) ? (now_ms - *down_ms) : 0u;
+    uint8_t was_hold = *hold_sent;
+    *down_ms = 0u;
+    *hold_sent = 0u;
+    if (!was_hold && held < (uint64_t)XI_GUIDE_HOLD_BIT_MS &&
+        (*last_sent_ms == 0u ||
+         (now_ms >= *last_sent_ms &&
+          (now_ms - *last_sent_ms) >= (uint64_t)XI_GUIDE_DEBOUNCE_MS))) {
+      *last_sent_ms = now_ms ? now_ms : 1u;
+      if (out_fire_short_cb) *out_fire_short_cb = 1u;
+    }
+  } else {
+    *hold_sent = 0u;
+  }
+  return 0u;
 }
