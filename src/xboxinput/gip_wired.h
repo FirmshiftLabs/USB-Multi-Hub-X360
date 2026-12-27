@@ -119,6 +119,22 @@ struct gip_wired_session {
   struct gip_output_queue out_q;
 };
 
+enum gip_match_reason {
+  GIP_MATCH_OK = 0,
+  GIP_MATCH_ERR_NULL = 1,
+  GIP_MATCH_ERR_BAD_IF_HDR = 2,
+  GIP_MATCH_ERR_NONZERO_IF_ALT = 3,
+  GIP_MATCH_ERR_TOO_FEW_EPS = 4,
+  GIP_MATCH_ERR_NOT_GIP_CLASS = 5,
+  GIP_MATCH_ERR_NO_PROFILE = 6,
+};
+
+// Matches Xbox 360 USB interface & device descriptors against the 28 trusted
+// wired GIP controller profiles (Interface 0, 0xFF/0x47/0xD0, >= 2 endpoints),
+// optionally writing a gip_match_reason code into out_reason.
+const struct gip_wired_profile* GipWiredMatchDescriptorEx(
+    const uint8_t* ifdesc, const uint8_t* devdesc, uint8_t* out_reason);
+
 // Matches Xbox 360 USB interface & device descriptors against the 28 trusted
 // wired GIP controller profiles (Interface 0, 0xFF/0x47/0xD0, >= 2 endpoints).
 const struct gip_wired_profile* GipWiredMatchDescriptor(

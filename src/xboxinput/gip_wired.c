@@ -94,13 +94,26 @@ const struct gip_wired_profile* GipWiredGetProfiles(size_t* out_count) {
   return kWiredProfiles;
 }
 
-const struct gip_wired_profile* GipWiredMatchDescriptor(
-    const uint8_t* ifdesc, const uint8_t* devdesc) {
-  if (!ifdesc || !devdesc) return NULL;
-  if (ifdesc[0] < 9u || ifdesc[1] != 0x04u) return NULL;
-  if (ifdesc[2] != 0u || ifdesc[3] != 0u) return NULL;
-  if (ifdesc[4] < 2u) return NULL;
+const struct gip_wired_profile* GipWiredMatchDescriptorEx(
+    const uint8_t* ifdesc, const uint8_t* devdesc, uint8_t* out_reason) {
+  if (!ifdesc || !devdesc) {
+    if (out_reason) *out_reason = (uint8_t)GIP_MATCH_ERR_NULL;
+    return NULL;
+  }
+  if (ifdesc[0] < 9u || ifdesc[1] != 0x04u) {
+    if (out_reason) *out_reason = (uint8_t)GIP_MATCH_ERR_BAD_IF_HDR;
+    return NULL;
+  }
+  if (ifdesc[2] != 0u || ifdesc[3] != 0u) {
+    if (out_reason) *out_reason = (uint8_t)GIP_MATCH_ERR_NONZERO_IF_ALT;
+    return NULL;
+  }
+  if (ifdesc[4] < 2u) {
+    if (out_reason) *out_reason = (uint8_t)GIP_MATCH_ERR_TOO_FEW_EPS;
+    return NULL;
+  }
   if (ifdesc[5] != 0xFFu || ifdesc[6] != 0x47u || ifdesc[7] != 0xD0u) {
+    if (out_reason) *out_reason = (uint8_t)GIP_MATCH_ERR_NOT_GIP_CLASS;
     return NULL;
   }
 
@@ -110,10 +123,17 @@ const struct gip_wired_profile* GipWiredMatchDescriptor(
   size_t n = sizeof(kWiredProfiles) / sizeof(kWiredProfiles[0]);
   for (size_t i = 0; i < n; ++i) {
     if (kWiredProfiles[i].vid == vid && kWiredProfiles[i].pid == pid) {
+      if (out_reason) *out_reason = (uint8_t)GIP_MATCH_OK;
       return &kWiredProfiles[i];
     }
   }
+  if (out_reason) *out_reason = (uint8_t)GIP_MATCH_ERR_NO_PROFILE;
   return NULL;
+}
+
+const struct gip_wired_profile* GipWiredMatchDescriptor(
+    const uint8_t* ifdesc, const uint8_t* devdesc) {
+  return GipWiredMatchDescriptorEx(ifdesc, devdesc, NULL);
 }
 
 static uint8_t next_seq(uint8_t* counter) {

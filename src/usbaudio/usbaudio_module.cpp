@@ -1227,11 +1227,26 @@ static bool ReenumerateBootDevice(DWORD pass) {
   bool logged = false;
   if (!g_playback_handle && g_device_gate.available() && !HubIsUnloading()) {
     if (TryResetTier1CachedConfig(pass, unrec_entries)) logged = true;
+    if (pass == 1u) {
+      DiagnosticsBootStage("t1_done", logged ? 1u : 0u,
+                           CountUnrecognizedEntries());
+      DiagnosticsFlushBootNow();
+    }
     if (g_playback_handle && !HasPendingBootXInputRecovery()) return true;
   }
 
   if (!g_playback_handle && g_device_gate.available() && !HubIsUnloading()) {
+    if (pass == 1u) {
+      DiagnosticsBootStage("t2_enter", CountUnrecognizedEntries(),
+                           g_reset_all_unrecognized ? 1u : 0u);
+      DiagnosticsFlushBootNow();
+    }
     if (TryResetTier2UnrecognizedList(pass)) logged = true;
+    if (pass == 1u) {
+      DiagnosticsBootStage("t2_done", logged ? 1u : 0u,
+                           CountUnrecognizedEntries());
+      DiagnosticsFlushBootNow();
+    }
     if (g_playback_handle && !HasPendingBootXInputRecovery()) return true;
   }
 
@@ -1317,15 +1332,29 @@ static bool ProfileForHandle(DeviceHandle* handle, AudioProfile* profile,
 
 static void RecordDevice(DeviceHandle* handle, int status,
                          UsbAudioDeviceDecision decision, BYTE rejection) {
+  static volatile LONG g_non_audio_diag_count = 0;
   UsbInterfaceDescriptor* interface_descriptor =
       handle && g_get_interface_descriptor
           ? g_get_interface_descriptor(handle) : 0;
-  // Only AudioStreaming interfaces are relevant. Avoid filling the bounded
-  // queue with unrelated failed USB interfaces on composite devices.
-  if (!interface_descriptor || interface_descriptor->interface_class != 1 ||
-      interface_descriptor->interface_subclass != 2) return;
   UsbDeviceDescriptor* device_descriptor =
       handle && g_get_device_descriptor ? g_get_device_descriptor(handle) : 0;
+  const bool is_audio_streaming =
+      interface_descriptor && interface_descriptor->interface_class == 1 &&
+      interface_descriptor->interface_subclass == 2;
+  if (!is_audio_streaming) {
+    if (status == 0) return;
+    const WORD vid_le = device_descriptor
+                            ? ReadWord((const BYTE*)device_descriptor + 8)
+                            : 0u;
+    const bool is_gip_if =
+        interface_descriptor &&
+        interface_descriptor->interface_class == 0xFFu &&
+        interface_descriptor->interface_subclass == 0x47u;
+    if (vid_le != 0x3537u && vid_le != 0x045Eu && !is_gip_if) return;
+    if (__atomic_load_n(&g_non_audio_diag_count, __ATOMIC_RELAXED) >= 16)
+      return;
+    if (InterlockedIncrement(&g_non_audio_diag_count) > 16) return;
+  }
   UsbAudioDeviceObservation observation;
   memset(&observation, 0, sizeof(observation));
   if (device_descriptor) {
@@ -1338,12 +1367,14 @@ static void RecordDevice(DeviceHandle* handle, int status,
     observation.device_protocol = device_descriptor->device_protocol;
     observation.configuration_count = device_descriptor->configuration_count;
   }
-  observation.interface_number = interface_descriptor->interface_number;
-  observation.alternate_setting = interface_descriptor->alternate_setting;
-  observation.interface_class = interface_descriptor->interface_class;
-  observation.interface_subclass = interface_descriptor->interface_subclass;
-  observation.interface_protocol = interface_descriptor->interface_protocol;
-  observation.endpoint_count = interface_descriptor->endpoint_count;
+  if (interface_descriptor) {
+    observation.interface_number = interface_descriptor->interface_number;
+    observation.alternate_setting = interface_descriptor->alternate_setting;
+    observation.interface_class = interface_descriptor->interface_class;
+    observation.interface_subclass = interface_descriptor->interface_subclass;
+    observation.interface_protocol = interface_descriptor->interface_protocol;
+    observation.endpoint_count = interface_descriptor->endpoint_count;
+  }
   observation.controller = handle ? (*((BYTE*)handle + 8) & 3) : 0xff;
   observation.rejection = rejection;
   observation.add_status = status;

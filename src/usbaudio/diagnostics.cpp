@@ -52,6 +52,7 @@ enum EventType {
   kEventMicDiag = 13,
   kEventBootStage = 14,
   kEventXboxInput = 15,
+  kEventXboxInputMatch = 16,
 };
 
 struct Event {
@@ -246,6 +247,7 @@ static const char* XboxInputStageName(DWORD stage) {
     case 4: return "bound";
     case 5: return "input";
     case 6: return "remove";
+    case 7: return "linked";
     default: return "unknown";
   }
 }
@@ -389,6 +391,18 @@ static void WriteEvent(TextBuffer& out, const Event& event) {
           v[2] & 0xFFFFul, (v[3] >> 16) & 0xFFul, (v[3] >> 8) & 0xFFul,
           v[3] & 0xFFul, v[4], v[5], v[6], v[9], (v[7] >> 8) & 0xFFul,
           v[7] & 0xFFul, v[8]);
+      break;
+    case kEventXboxInputMatch:
+      out.Append(
+          "tick=%lu event=xi_match call=%lu vid=%04lx pid=%04lx "
+          "dev=0x%08lx if0=0x%08lx if1=0x%08lx match=%lu reason=%lu "
+          "flags=0x%08lx\n",
+          (unsigned long)event.tick, (unsigned long)v[0],
+          (unsigned long)((v[1] >> 16) & 0xFFFFu),
+          (unsigned long)(v[1] & 0xFFFFu), (unsigned long)v[2],
+          (unsigned long)v[3], (unsigned long)v[4],
+          (unsigned long)((v[5] >> 8) & 0xFFu),
+          (unsigned long)(v[5] & 0xFFu), (unsigned long)v[6]);
       break;
   }
 }
@@ -682,6 +696,21 @@ extern "C" void HubDiagnosticsXboxInput(uint32_t stage, uint32_t slot,
       (DWORD)in_errs,
   };
   Queue(kEventXboxInput, values, 10, 0, 0);
+}
+
+extern "C" void HubDiagnosticsXboxInputMatch(uint32_t call_idx,
+                                             uint32_t vid_pid,
+                                             uint32_t dev_info,
+                                             uint32_t if_hdr0,
+                                             uint32_t if_hdr1,
+                                             uint32_t match_reason,
+                                             uint32_t flags_extra) {
+  DWORD values[7] = {
+      (DWORD)call_idx,     (DWORD)vid_pid,      (DWORD)dev_info,
+      (DWORD)if_hdr0,      (DWORD)if_hdr1,      (DWORD)match_reason,
+      (DWORD)flags_extra,
+  };
+  Queue(kEventXboxInputMatch, values, 7, 0, 0);
 }
 
 static bool HasPendingEvents() {

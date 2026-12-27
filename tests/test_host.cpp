@@ -918,7 +918,7 @@ int main(void) {
 
   // 22. Boot storage settle gate, NTP jump resilience & HDD-less USB-only routing
   {
-    assert(strcmp(HUB_VERSION_STRING, "0.3.1-rc2") == 0);
+    assert(strcmp(HUB_VERSION_STRING, "0.3.1-rc3") == 0);
     struct HubBootSettleState st;
     HubBootSettleInit(&st, 1000u, 0x82000000u);
     // Blocked before 8000ms attach window
@@ -1437,7 +1437,7 @@ int main(void) {
 
   // 30. v0.3.0 INI options, Kernel 17559 Guard, & XInputCapsPatch validator
   {
-    assert(strcmp(HUB_VERSION_STRING, "0.3.1-rc2") == 0);
+    assert(strcmp(HUB_VERSION_STRING, "0.3.1-rc3") == 0);
 
     struct hub_config cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -2458,6 +2458,139 @@ int main(void) {
     rx64[3] = 0x04u; rx64[4] = 0x00u;
     assert(GipWiredSessionProcessRx(&gs, rx64, 64u) == 1);
     assert(gs.status_connected == 0u);
+  }
+
+  // 39. v0.3.1-rc3 GipWiredMatchDescriptorEx reason codes (0..6) & xi_match format parity
+  {
+    auto make_dev = [](uint16_t vid, uint16_t pid, uint8_t out[18]) {
+      memset(out, 0xCC, 18);
+      out[0] = 18;
+      out[1] = 1;
+      out[4] = 0xFF;
+      out[5] = 0x47;
+      out[6] = 0xD0;
+      out[8] = (uint8_t)(vid & 0xFFu);
+      out[9] = (uint8_t)(vid >> 8);
+      out[10] = (uint8_t)(pid & 0xFFu);
+      out[11] = (uint8_t)(pid >> 8);
+    };
+
+    const uint8_t gip_if0[9] = {9, 4, 0, 0, 2, 0xFF, 0x47, 0xD0, 0};
+    const uint8_t gip_if0_3ep[9] = {9, 4, 0, 0, 3, 0xFF, 0x47, 0xD0, 0xFF};
+    uint8_t dev_wuchang[18];
+    uint8_t dev_series[18];
+    uint8_t dev_other[18];
+    make_dev(0x3537u, 0x10A7u, dev_wuchang);
+    make_dev(0x045Eu, 0x0B12u, dev_series);
+
+    // Reason 1: NULL pointers (with and without out_reason)
+    uint8_t reason = 0xAAu;
+    assert(GipWiredMatchDescriptorEx(NULL, dev_wuchang, &reason) == NULL &&
+           reason == GIP_MATCH_ERR_NULL);
+    reason = 0xAAu;
+    assert(GipWiredMatchDescriptorEx(gip_if0, NULL, &reason) == NULL &&
+           reason == GIP_MATCH_ERR_NULL);
+    reason = 0xAAu;
+    assert(GipWiredMatchDescriptorEx(NULL, NULL, &reason) == NULL &&
+           reason == GIP_MATCH_ERR_NULL);
+    assert(GipWiredMatchDescriptorEx(NULL, NULL, NULL) == NULL);
+
+    // Reason 2: bad interface header (bLength < 9 or bDescriptorType != 0x04)
+    const uint8_t bad_len[9] = {8, 4, 0, 0, 2, 0xFF, 0x47, 0xD0, 0};
+    const uint8_t bad_type[9] = {9, 2, 0, 0, 2, 0xFF, 0x47, 0xD0, 0};
+    assert(GipWiredMatchDescriptorEx(bad_len, dev_wuchang, &reason) == NULL &&
+           reason == GIP_MATCH_ERR_BAD_IF_HDR);
+    assert(GipWiredMatchDescriptorEx(bad_type, dev_wuchang, &reason) == NULL &&
+           reason == GIP_MATCH_ERR_BAD_IF_HDR);
+
+    // Reason 3: non-zero IF# or Alt
+    const uint8_t bad_if[9] = {9, 4, 1, 0, 2, 0xFF, 0x47, 0xD0, 0};
+    const uint8_t bad_alt[9] = {9, 4, 0, 1, 2, 0xFF, 0x47, 0xD0, 0};
+    assert(GipWiredMatchDescriptorEx(bad_if, dev_wuchang, &reason) == NULL &&
+           reason == GIP_MATCH_ERR_NONZERO_IF_ALT);
+    assert(GipWiredMatchDescriptorEx(bad_alt, dev_wuchang, &reason) == NULL &&
+           reason == GIP_MATCH_ERR_NONZERO_IF_ALT);
+
+    // Reason 4: fewer than 2 endpoints
+    const uint8_t ep0[9] = {9, 4, 0, 0, 0, 0xFF, 0x47, 0xD0, 0};
+    const uint8_t ep1[9] = {9, 4, 0, 0, 1, 0xFF, 0x47, 0xD0, 0};
+    assert(GipWiredMatchDescriptorEx(ep0, dev_wuchang, &reason) == NULL &&
+           reason == GIP_MATCH_ERR_TOO_FEW_EPS);
+    assert(GipWiredMatchDescriptorEx(ep1, dev_wuchang, &reason) == NULL &&
+           reason == GIP_MATCH_ERR_TOO_FEW_EPS);
+
+    // Reason 5: not FF/47/D0
+    const uint8_t non_gip[5][9] = {
+        {9, 4, 0, 0, 2, 0xFF, 0x5D, 0x01, 0},
+        {9, 4, 0, 0, 2, 0x01, 0x02, 0x00, 0},
+        {9, 4, 0, 0, 2, 0xFF, 0x47, 0x00, 0},
+        {9, 4, 0, 0, 2, 0xFF, 0x48, 0xD0, 0},
+        {9, 4, 0, 0, 2, 0x03, 0x00, 0x00, 0},
+    };
+    for (size_t i = 0; i < 5u; ++i) {
+      reason = 0xAAu;
+      assert(GipWiredMatchDescriptorEx(non_gip[i], dev_wuchang, &reason) == NULL &&
+             reason == GIP_MATCH_ERR_NOT_GIP_CLASS);
+    }
+
+    // Reason 6: VID/PID not in kWiredProfiles[] (dongle PID2, fallback, PC HID, MS adapters/360)
+    static const uint32_t kNoProfileVidPid[] = {
+        0x12345678u,
+        0x045E02FEu, 0x045E028Eu,
+        0x353710A8u, 0x3537109Cu, 0x3537105Eu, 0x35371004u,
+        0x353710A9u, 0x3537105Fu, 0x35371022u,
+    };
+    for (size_t i = 0; i < sizeof(kNoProfileVidPid) / sizeof(kNoProfileVidPid[0]);
+         ++i) {
+      uint16_t vid = (uint16_t)(kNoProfileVidPid[i] >> 16);
+      uint16_t pid = (uint16_t)(kNoProfileVidPid[i] & 0xFFFFu);
+      make_dev(vid, pid, dev_other);
+      reason = 0xAAu;
+      assert(GipWiredMatchDescriptorEx(gip_if0, dev_other, &reason) == NULL &&
+             reason == GIP_MATCH_ERR_NO_PROFILE);
+    }
+
+    // Reason 0: match Wuchang 3537:10A7 and Series X|S 045E:0B12
+    reason = 0xAAu;
+    const struct gip_wired_profile* pw =
+        GipWiredMatchDescriptorEx(gip_if0, dev_wuchang, &reason);
+    assert(pw != NULL && pw->vid == 0x3537u && pw->pid == 0x10A7u &&
+           reason == GIP_MATCH_OK);
+    assert(GipWiredMatchDescriptorEx(gip_if0_3ep, dev_wuchang, &reason) == pw &&
+           reason == GIP_MATCH_OK);
+    assert(GipWiredMatchDescriptorEx(gip_if0, dev_wuchang, NULL) == pw);
+    const struct gip_wired_profile* ps =
+        GipWiredMatchDescriptorEx(gip_if0, dev_series, &reason);
+    assert(ps != NULL && ps->vid == 0x045Eu && ps->pid == 0x0B12u &&
+           reason == GIP_MATCH_OK);
+
+    // Format parity check matching Diagnostics WriteEvent for kEventXboxInputMatch
+    char line[256];
+    uint32_t tick = 12345u;
+    uint32_t call_idx = 1u;
+    uint32_t vid_pid = 0x353710A7u;
+    uint32_t dev_info = 0x01FF47D0u;
+    uint32_t if_hdr0 = 0x09040000u;
+    uint32_t if_hdr1 = 0x02FF47D0u;
+    uint32_t match_reason = (1u << 8) | (uint32_t)GIP_MATCH_OK;
+    uint32_t flags_extra = 0x00000001u;
+    int len = hub_snprintf(
+        line, sizeof(line),
+        "tick=%lu event=xi_match call=%lu vid=%04lx pid=%04lx "
+        "dev=0x%08lx if0=0x%08lx if1=0x%08lx match=%lu reason=%lu "
+        "flags=0x%08lx\n",
+        (unsigned long)tick, (unsigned long)call_idx,
+        (unsigned long)((vid_pid >> 16) & 0xFFFFu),
+        (unsigned long)(vid_pid & 0xFFFFu), (unsigned long)dev_info,
+        (unsigned long)if_hdr0, (unsigned long)if_hdr1,
+        (unsigned long)((match_reason >> 8) & 0xFFu),
+        (unsigned long)(match_reason & 0xFFu), (unsigned long)flags_extra);
+    assert(len > 0);
+    assert(strcmp(
+               line,
+               "tick=12345 event=xi_match call=1 vid=3537 pid=10a7 "
+               "dev=0x01ff47d0 if0=0x09040000 if1=0x02ff47d0 match=1 reason=0 "
+               "flags=0x00000001\n") == 0);
   }
   printf("ALL_HOST_TESTS_PASSED\n");
   return 0;

@@ -31,6 +31,12 @@ void HubDiagnosticsXboxInput(uint32_t stage, uint32_t slot, uint32_t vid_pid,
                              uint32_t state_user, uint32_t last_rx_hdr,
                              uint32_t in_errs);
 
+// Queues a compact XiMatchC descriptor diagnostic event (PASSIVE_LEVEL caller).
+void HubDiagnosticsXboxInputMatch(uint32_t call_idx, uint32_t vid_pid,
+                                  uint32_t dev_info, uint32_t if_hdr0,
+                                  uint32_t if_hdr1, uint32_t match_reason,
+                                  uint32_t flags_extra);
+
 #ifdef __cplusplus
 }
 #endif

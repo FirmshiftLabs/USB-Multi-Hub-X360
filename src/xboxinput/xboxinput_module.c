@@ -163,6 +163,25 @@ struct xi_remove_diag {
   uint32_t in_errs;
 };
 
+#define XI_MATCH_DIAG_RING_CAP 16u
+#define XI_MATCH_DIAG_MAX_LOGS 32u
+
+enum {
+  XI_MATCH_ERR_NO_SLOT = 7u,
+  XI_MATCH_ERR_STOPPING = 8u,
+};
+
+struct xi_match_diag {
+  volatile uint32_t ready;
+  uint32_t call_idx;
+  uint32_t vid_pid;      /* (vid_le << 16) | pid_le from devdesc[8..11] */
+  uint32_t dev_info;     /* (devdesc[1]<<24)|(devdesc[4]<<16)|(devdesc[5]<<8)|devdesc[6] */
+  uint32_t if_hdr0;      /* (ifdesc[0]<<24)|(ifdesc[1]<<16)|(ifdesc[2]<<8)|ifdesc[3] */
+  uint32_t if_hdr1;      /* (ifdesc[4]<<24)|(ifdesc[5]<<16)|(ifdesc[6]<<8)|ifdesc[7] */
+  uint32_t match_reason; /* (matched << 8) | reason */
+  uint32_t flags_self;   /* g_xi_driver.flags */
+};
+
 struct xi_usbd_call {
   uint32_t op;
   int slot_idx;
@@ -202,6 +221,10 @@ static void (*g_xi_reset_all_unrec)(void* ctx);
 
 static struct xi_slot g_xi_slots[XI_MAX_SLOTS];
 static struct xi_remove_diag g_xi_remove_diag[XI_MAX_SLOTS];
+static volatile uint32_t g_xi_match_calls;
+static struct xi_match_diag g_xi_match_diag[XI_MATCH_DIAG_RING_CAP];
+static volatile uint32_t g_xi_match_diag_head;
+static volatile uint32_t g_xi_match_diag_tail;
 static const struct gip_wired_profile* g_xi_pending_profile;
 static int g_xi_pending_slot = -1;
 
@@ -551,16 +574,79 @@ static void unlink_xi_driver(void* arg) {
   g_xi_driver_linked = 0u;
 }
 
+static void xi_record_match_diag(uint32_t call_idx, const uint8_t* ifdesc,
+                                 const uint8_t* devdesc, uint32_t matched,
+                                 uint32_t reason, uint32_t flags_self) {
+  for (;;) {
+    uint32_t head =
+        __atomic_load_n(&g_xi_match_diag_head, __ATOMIC_RELAXED);
+    uint32_t tail =
+        __atomic_load_n(&g_xi_match_diag_tail, __ATOMIC_ACQUIRE);
+    if (head >= XI_MATCH_DIAG_MAX_LOGS ||
+        (head - tail) >= XI_MATCH_DIAG_RING_CAP) {
+      return;
+    }
+    if (__atomic_compare_exchange_n(&g_xi_match_diag_head, &head, head + 1u, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+      struct xi_match_diag* e =
+          &g_xi_match_diag[head % XI_MATCH_DIAG_RING_CAP];
+      uint32_t vid_pid = 0u;
+      uint32_t dev_info = 0u;
+      uint32_t if_hdr0 = 0u;
+      uint32_t if_hdr1 = 0u;
+      if (devdesc) {
+        uint32_t vid =
+            (uint32_t)devdesc[8] | ((uint32_t)devdesc[9] << 8);
+        uint32_t pid =
+            (uint32_t)devdesc[10] | ((uint32_t)devdesc[11] << 8);
+        vid_pid = (vid << 16) | pid;
+        dev_info = ((uint32_t)devdesc[1] << 24) |
+                   ((uint32_t)devdesc[4] << 16) |
+                   ((uint32_t)devdesc[5] << 8) | (uint32_t)devdesc[6];
+      }
+      if (ifdesc) {
+        if_hdr0 = ((uint32_t)ifdesc[0] << 24) |
+                  ((uint32_t)ifdesc[1] << 16) |
+                  ((uint32_t)ifdesc[2] << 8) | (uint32_t)ifdesc[3];
+        if_hdr1 = ((uint32_t)ifdesc[4] << 24) |
+                  ((uint32_t)ifdesc[5] << 16) |
+                  ((uint32_t)ifdesc[6] << 8) | (uint32_t)ifdesc[7];
+      }
+      e->call_idx = call_idx;
+      e->vid_pid = vid_pid;
+      e->dev_info = dev_info;
+      e->if_hdr0 = if_hdr0;
+      e->if_hdr1 = if_hdr1;
+      e->match_reason = ((matched & 0xFFu) << 8) | (reason & 0xFFu);
+      e->flags_self = flags_self;
+      XI_BARRIER();
+      __atomic_store_n(&e->ready, 1u, __ATOMIC_RELEASE);
+      return;
+    }
+  }
+}
+
 XI_BODY uint32_t XiMatchC(const uint8_t* ifdesc, const uint8_t* devdesc,
                           struct usbd_class_driver* self) {
-  (void)self;
+  uint32_t call_idx =
+      __atomic_add_fetch(&g_xi_match_calls, 1u, __ATOMIC_RELAXED);
+  uint32_t flags_self = self ? self->flags : g_xi_driver.flags;
   g_xi_pending_profile = NULL;
   g_xi_pending_slot = -1;
-  if (g_xi_stop) return 0u;
+  if (g_xi_stop) {
+    xi_record_match_diag(call_idx, ifdesc, devdesc, 0u, XI_MATCH_ERR_STOPPING,
+                         flags_self);
+    return 0u;
+  }
 
+  uint8_t reason = 0u;
   const struct gip_wired_profile* prof =
-      GipWiredMatchDescriptor(ifdesc, devdesc);
-  if (!prof) return 0u;
+      GipWiredMatchDescriptorEx(ifdesc, devdesc, &reason);
+  if (!prof) {
+    xi_record_match_diag(call_idx, ifdesc, devdesc, 0u, (uint32_t)reason,
+                         flags_self);
+    return 0u;
+  }
 
   for (int i = 0; i < XI_MAX_SLOTS; ++i) {
     if (!g_xi_slots[i].node && !g_xi_slots[i].removing &&
@@ -570,9 +656,13 @@ XI_BODY uint32_t XiMatchC(const uint8_t* ifdesc, const uint8_t* devdesc,
       g_xi_pending_profile = prof;
       g_xi_pending_slot = i;
       XI_BARRIER();
+      xi_record_match_diag(call_idx, ifdesc, devdesc, 1u, (uint32_t)GIP_MATCH_OK,
+                           flags_self);
       return 1u;
     }
   }
+  xi_record_match_diag(call_idx, ifdesc, devdesc, 0u, XI_MATCH_ERR_NO_SLOT,
+                       flags_self);
   return 0u;
 }
 
@@ -939,14 +1029,19 @@ static int xi_ensure_hooks_installed(void) {
 
 /* ---- Boot unrecognized rescan fallback when EnableUsbAudio=0 ------------------------- */
 
-static int xi_has_any_unrec_device(void) {
+static uint32_t xi_count_unrec_devices(void) {
+  uint32_t count = 0u;
   for (int i = 0; i < K_UNRECOGNIZED_COUNT; ++i) {
     void* node = *(void* volatile*)(uintptr_t)(K_UNRECOGNIZED + (uint32_t)i * 8u);
     uint32_t mask =
         *(volatile uint32_t*)(uintptr_t)(K_UNRECOGNIZED + (uint32_t)i * 8u + 4u);
-    if (node && mask) return 1;
+    if (node && mask) ++count;
   }
-  return 0;
+  return count;
+}
+
+static int xi_has_any_unrec_device(void) {
+  return xi_count_unrec_devices() != 0u ? 1 : 0;
 }
 
 static int xi_any_slot_claimed(void) {
@@ -1033,12 +1128,64 @@ XI_BODY uint32_t XiDriverThreadC(void* context) {
     xi_sleep_ms(50u);
   }
   if (!g_xi_stop && !HubIsUnloading()) {
+    for (int w = 0;
+         w < 20 && !g_xi_driver_linked && !g_xi_stop && !HubIsUnloading();
+         ++w) {
+      xi_sleep_ms(10u);
+    }
+    if (!g_xi_stop && !HubIsUnloading()) {
+      uint32_t linked = g_xi_driver_linked ? 1u : 0u;
+      struct usbd_class_driver* head =
+          (struct usbd_class_driver*)(uintptr_t)K_DRIVER_LIST;
+      void* head_flink = *(void* volatile*)&head->flink;
+      uint32_t is_head = (head_flink == (const void*)&g_xi_driver) ? 1u : 0u;
+      uint32_t unrec_cnt = xi_count_unrec_devices();
+      uint32_t calls_now =
+          __atomic_load_n(&g_xi_match_calls, __ATOMIC_RELAXED);
+      uint32_t drv_flags = g_xi_driver.flags;
+      HubDiagnosticsXboxInput(
+          7u, linked, (is_head << 16) | (unrec_cnt & 0xFFFFu),
+          (linked << 16) | (is_head << 8) | (unrec_cnt & 0xFFu), unrec_cnt,
+          calls_now, 0u, ((linked | (is_head << 1)) << 8), drv_flags, 0u);
+    }
     xi_try_boot_unrec_rescan();
   }
+
+  uint32_t xi_match_logged = 0u;
+  int has_last_match = 0;
+  struct xi_match_diag last_match;
+  memset(&last_match, 0, sizeof(last_match));
 
   while (!g_xi_stop && !HubIsUnloading()) {
     uint64_t now_ms = xi_now_ms();
     int any_active = 0;
+
+    while (__atomic_load_n(&g_xi_match_diag_tail, __ATOMIC_RELAXED) !=
+           __atomic_load_n(&g_xi_match_diag_head, __ATOMIC_ACQUIRE)) {
+      uint32_t tail =
+          __atomic_load_n(&g_xi_match_diag_tail, __ATOMIC_RELAXED);
+      struct xi_match_diag* item =
+          &g_xi_match_diag[tail % XI_MATCH_DIAG_RING_CAP];
+      if (!__atomic_load_n(&item->ready, __ATOMIC_ACQUIRE)) break;
+      struct xi_match_diag snap = *item;
+      __atomic_store_n(&item->ready, 0u, __ATOMIC_RELEASE);
+      __atomic_store_n(&g_xi_match_diag_tail, tail + 1u, __ATOMIC_RELEASE);
+      if (xi_match_logged < XI_MATCH_DIAG_MAX_LOGS) {
+        if (has_last_match && snap.vid_pid == last_match.vid_pid &&
+            snap.dev_info == last_match.dev_info &&
+            snap.if_hdr0 == last_match.if_hdr0 &&
+            snap.if_hdr1 == last_match.if_hdr1 &&
+            snap.match_reason == last_match.match_reason) {
+          continue;
+        }
+        HubDiagnosticsXboxInputMatch(snap.call_idx, snap.vid_pid,
+                                     snap.dev_info, snap.if_hdr0, snap.if_hdr1,
+                                     snap.match_reason, snap.flags_self);
+        last_match = snap;
+        has_last_match = 1;
+        ++xi_match_logged;
+      }
+    }
 
     for (int i = 0; i < XI_MAX_SLOTS; ++i) {
       struct xi_remove_diag* rd = &g_xi_remove_diag[i];
@@ -1262,8 +1409,12 @@ int XboxInputModuleInit(void* module_handle) {
 
   memset(g_xi_slots, 0, sizeof(g_xi_slots));
   memset(g_xi_remove_diag, 0, sizeof(g_xi_remove_diag));
+  memset(g_xi_match_diag, 0, sizeof(g_xi_match_diag));
   memset(g_xi_calls, 0, sizeof(g_xi_calls));
   memset(g_xi_xam_queue, 0, sizeof(g_xi_xam_queue));
+  g_xi_match_calls = 0u;
+  g_xi_match_diag_head = 0u;
+  g_xi_match_diag_tail = 0u;
   g_xi_call_head = g_xi_call_tail = g_xi_drain_busy = 0u;
   g_xi_xam_head = g_xi_xam_tail = 0u;
   g_xi_stop = 0u;
@@ -1274,6 +1425,12 @@ int XboxInputModuleInit(void* module_handle) {
   g_xi_dpc.initialize(&g_xi_call_dpc, (void*)XiCallDpc, 0);
   g_xi_call_dpc.target_processor = g_xi_dpc.usbd_processor;
 
+  memset(&g_xi_driver, 0, sizeof(g_xi_driver));
+  g_xi_driver.flags = *(volatile uint32_t*)(uintptr_t)(K_WGC_DRIVER + 0x08u);
+  g_xi_driver.add_device = XiAddDevice;
+  g_xi_driver.remove_device = XiRemoveDevice;
+  g_xi_driver.match = XiMatch;
+
   HANDLE drv_thread = NULL;
   uint32_t tid = 0u;
   if (ExCreateThread(&drv_thread, XI_DRV_THREAD_STACK, &tid, 0,
@@ -1282,12 +1439,6 @@ int XboxInputModuleInit(void* module_handle) {
     return 0;
   }
   NtClose(drv_thread);
-
-  memset(&g_xi_driver, 0, sizeof(g_xi_driver));
-  g_xi_driver.flags = *(volatile uint32_t*)(uintptr_t)(K_WGC_DRIVER + 0x08u);
-  g_xi_driver.add_device = XiAddDevice;
-  g_xi_driver.remove_device = XiRemoveDevice;
-  g_xi_driver.match = XiMatch;
 
   g_xi_dpc.initialize(&g_xi_link_dpc, (void*)XiLinkDpc, 0);
   g_xi_link_dpc.target_processor = g_xi_dpc.usbd_processor;
